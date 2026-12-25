@@ -204,13 +204,15 @@
                     android:textSize="11sp" />
             </LinearLayout>
 
-            <ListView
+            <com.smarteye.s3transfer.demo.ScrollableListView
                 android:id="@+id/lv_tasks"
                 android:layout_width="match_parent"
-                android:layout_height="240dp"
+                android:layout_height="260dp"
                 android:layout_marginTop="4dp"
                 android:divider="#E0E0E0"
-                android:dividerHeight="1dp" />
+                android:dividerHeight="1dp"
+                android:fadeScrollbars="false"
+                android:nestedScrollingEnabled="true" />
 
             <TextView
                 android:layout_width="match_parent"

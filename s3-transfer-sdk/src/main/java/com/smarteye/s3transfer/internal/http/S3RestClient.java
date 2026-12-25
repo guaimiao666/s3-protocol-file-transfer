@@ -254,6 +254,38 @@ public final class S3RestClient {
     }
 
     /**
+     * 删除远端对象：{@code DELETE /bucket/key}。
+     * 若服务端返回 404 / NoSuchKey，视为已删除完毕（幂等成功）。
+     */
+    public void deleteObject(S3Config config,
+                             String bucket,
+                             String objectKey) throws S3Exception {
+        final HttpUrl url = S3EndpointResolver.resolveUrl(config, bucket, objectKey, null);
+        try {
+            executeWithRetry(config, null, new RequestFactory() {
+                @Override
+                public Request build() throws S3Exception {
+                    Request request = new Request.Builder()
+                            .url(url)
+                            .delete()
+                            .build();
+                    return signRequest(request, config, AwsV4Signer.EMPTY_SHA256);
+                }
+            }, new ResponseHandler<Void>() {
+                @Override
+                public Void handle(Response response, String bodyString) {
+                    return null;
+                }
+            });
+        } catch (S3Exception e) {
+            if (e.getHttpStatus() == 404 || "NoSuchKey".equalsIgnoreCase(e.getS3Code())) {
+                return;
+            }
+            throw e;
+        }
+    }
+
+    /**
      * 中止分片上传并清理服务端临时碎片：{@code DELETE /bucket/key?uploadId=ID}。
      * 若服务端返回 404 / NoSuchUpload，视为已清理完毕并忽略。
      */

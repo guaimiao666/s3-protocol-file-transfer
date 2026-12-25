@@ -18,6 +18,8 @@
 s3-transfer-sdk/build/outputs/aar/s3-transfer-sdk-release.aar
 ```
 
+> **提示**：由于项目使用 AGP `3.5.4` + Gradle `5.4.1`，执行 Gradle 构建与单元测试前需确保 `JAVA_HOME` 指向 **JDK 8 或 JDK 11**（JDK 17+ 不兼容）。
+
 ---
 
 ## 二、集成方式
@@ -152,6 +154,8 @@ android:networkSecurityConfig="@xml/network_security_config"
    - 本机（PC）的 `localhost:9000` 在 Android 模拟器中需要填 **`http://10.0.2.2:9000`**。
 4. **真机连内网 MinIO**
    - 确保手机和电脑在同一局域网，填电脑局域网 IP（如 `http://192.168.1.10:9000`），并放行 Windows 防火墙 9000 端口。
+5. **本地使用 RustFS 替代 MinIO 测试**
+   - RustFS（S3 API 默认 `9000` 端口 + Web 控制台默认 `9001` 端口）可直接使用 Demo 的 **MinIO** 预设（`pathStyleAccess = true`、`region = us-east-1`）。
 
 ---
 

@@ -19,6 +19,7 @@
 | `TransferState` | 任务生命周期状态枚举 |
 | `TransferListener` | 任务事件回调接口（Android 默认切回主线程） |
 | `TransferListenerAdapter` | `TransferListener` 空实现基类，便于按需重写 |
+| `DeleteCallback` | 远端对象删除结果回调接口（Android 默认切回主线程） |
 | `S3ErrorCode` | SDK 错误码常量 |
 | `S3Exception` | 结构化异常（含 `errorCode`、`httpStatus`、`s3Code`、`requestId`、`retryable`） |
 
@@ -74,6 +75,10 @@ S3TransferManager manager = S3TransferManager.getInstance(context);
 | `void resume(String taskId, S3Config overrideConfig, TransferListener listener)` | 恢复任务并显式传入配置（推荐用于重启后注入最新 STS 凭证） |
 | `void cancel(String taskId)` | 取消任务，并异步发送 `AbortMultipartUpload` 清理服务端碎片 |
 | `void deleteTask(String taskId)` | 删除本地任务与分片记录（若任务正在上传，会先触发取消） |
+| `void deleteTask(String taskId, boolean deleteRemoteObject, DeleteCallback callback)` | 删除任务记录，并可选同时删除远端存储桶中的对象（或中止未完成分片会话）；已完成任务在远端删除成功后才删本地记录 |
+| `void deleteTask(String taskId, S3Config overrideConfig, boolean deleteRemoteObject, DeleteCallback callback)` | 同上，支持显式传入覆写配置（如进程重启后使用最新凭证） |
+| `void deleteRemoteObject(String configId, String bucket, String objectKey, DeleteCallback callback)` | 直接删除指定已注册平台存储桶中的远端对象（404 / `NoSuchKey` 幂等视为成功） |
+| `void deleteRemoteObject(S3Config config, String bucket, String objectKey, DeleteCallback callback)` | 同上，直接传入 `S3Config` 实例 |
 | `TransferTask getTask(String taskId)` | 查询单个任务最新快照 |
 | `List<TransferTask> getAllTasks()` | 查询全部持久化任务（按创建时间倒序） |
 | `void setListener(String taskId, TransferListener listener)` | 重新绑定/替换监听器（如页面重建后） |
@@ -126,7 +131,9 @@ S3Config.custom(endpoint, region, credentialsProvider)
 
 ---
 
-## 五、`TransferListener` 与线程模型
+## 五、回调接口与线程模型
+
+### `TransferListener`
 
 ```java
 public interface TransferListener {
@@ -137,7 +144,17 @@ public interface TransferListener {
 }
 ```
 
-- **线程保证**：通过 `S3TransferManager.getInstance(context)` 获取的单例，所有回调默认派发到 **Android 主线程（`Looper.getMainLooper()`）**，可直接更新 UI。
+### `DeleteCallback`
+
+```java
+public interface DeleteCallback {
+    void onSuccess();
+    void onError(S3Exception error);
+}
+```
+
+- **线程保证**：通过 `S3TransferManager.getInstance(context)` 获取的单例，`TransferListener` 与 `DeleteCallback` 的所有回调默认派发到 **Android 主线程（`Looper.getMainLooper()`）**，可直接更新 UI。
+- **幂等删除语义**：当服务端返回 HTTP `404` 或 S3 错误码 `NoSuchKey` 时，`DeleteCallback.onSuccess()` 会被调用（视为远端已清理完毕）。
 - **进度节流**：`onProgressChanged` 内部按约 `100ms` 节流，并在分片完成/全部完成时强制触发一次。
 
 ---
@@ -269,4 +286,32 @@ S3CredentialsProvider stsProvider = new S3CredentialsProvider() {
 S3Config config = S3Config.aliyunOss("https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", stsProvider)
         .defaultBucket("your-oss-bucket")
         .build();
+```
+
+### 5. 删除任务与远端存储桶文件
+
+```java
+// 1. 删除任务并联动删除远端存储桶中的文件（已完成任务远端删除成功后才删本地 SQLite 记录）
+// 若进程重启后尚未 registerConfig，可改用带 overrideConfig 的重载：
+// manager.deleteTask(taskId, overrideConfig, true, callback);
+manager.deleteTask(taskId, true, new DeleteCallback() {
+    @Override
+    public void onSuccess() {
+        // 已删除远端文件及本地记录（未完成任务则已中止远端分片并清理本地记录）
+    }
+
+    @Override
+    public void onError(S3Exception error) {
+        // 远端删除失败时，本地记录会被保留以便重试
+    }
+});
+
+// 2. 直接按平台配置 + Bucket + ObjectKey 删除远端对象（404 / NoSuchKey 幂等视为成功）
+manager.deleteRemoteObject("minio", "smarteye-media", "videos/2026/record.mp4", new DeleteCallback() {
+    @Override
+    public void onSuccess() { }
+
+    @Override
+    public void onError(S3Exception error) { }
+});
 ```

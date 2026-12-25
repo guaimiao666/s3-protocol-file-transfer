@@ -5,9 +5,9 @@
 ![AGP](https://img.shields.io/badge/AGP-3.5.4-blue)
 ![Gradle](https://img.shields.io/badge/Gradle-5.4.1-blue)
 ![AndroidX](https://img.shields.io/badge/AndroidX-None-brightgreen)
-![AAR Size](https://img.shields.io/badge/Release%20AAR-~91%20KB-success)
+![AAR Size](https://img.shields.io/badge/Release%20AAR-~99%20KB-success)
 
-纯 **Java** 自研的多平台 **S3 协议文件传输 Android SDK**（基于 **OkHttp 3.12.13** + **原生 SQLite** + **AWS Signature Version 4**），专为 **AGP 3.5.4 / Gradle 5.4.1 / 非 AndroidX / API 21+** 工程环境打造。零 Kotlin、零 AndroidX、零 AWS 历史包袱，独立封装为 `:s3-transfer-sdk` 模块（Release AAR 仅约 **91 KB**）。
+纯 **Java** 自研的多平台 **S3 协议文件传输 Android SDK**（基于 **OkHttp 3.12.13** + **原生 SQLite** + **AWS Signature Version 4**），专为 **AGP 3.5.4 / Gradle 5.4.1 / 非 AndroidX / API 21+** 工程环境打造。零 Kotlin、零 AndroidX、零 AWS 历史包袱，独立封装为 `:s3-transfer-sdk` 模块（Release AAR 仅约 **99 KB**）。
 
 ---
 
@@ -17,6 +17,7 @@
 - **大文件自动分片上传**：文件大小 ≤ 阈值（默认 `5 MB`）走单次 `PutObject`；超过阈值自动切分片走标准 `Multipart Upload`（支持 `1~8` 并发分片上传，超大文件自动调整分片大小保证不超过 10,000 片）。
 - **持久化断点续传与对账**：内置 SQLite（`smarteye_s3_transfer.db`）持久化 `UploadId` 与分片 `ETag`，进程重启后可恢复任务；恢复时自动调用 `ListParts` 与服务端对账跳过已完成分片；若服务端分片会话已过期（`NoSuchUpload`），自动重建会话。
 - **秒级暂停 / 恢复 / 取消**：暂停与取消均立即通过 `OkHttp Call.cancel()` 中断底层 Socket IO；取消时自动发送 `AbortMultipartUpload` 清理服务端碎片。
+- **远端对象删除与幂等清理**：支持通过 `deleteTask(taskId, true, callback)` 联动删除远端桶文件（已完成任务远端删除成功后再删本地记录），也支持 `deleteRemoteObject(...)` 直接删除远端对象（404 / `NoSuchKey` 幂等成功），通过独立控制线程池避免被并发上传阻塞。
 - **零 OOM 流式传输**：通过 `RandomAccessFile` + 固定 `32 KB` / `64 KB` 缓冲区流式读取分片并计算 SHA-256，大文件上传不占堆内存。
 - **安全凭证设计**：支持永久 AK/SK 与 **STS 临时凭证动态刷新**（`S3CredentialsProvider`），**绝不将任何密钥写入 SQLite**。
 - **自动错误重试**：针对超时、网络波动与 HTTP `408 / 429 / 5xx` 等可重试错误内置指数退避重试，对 `403` 签名/鉴权错误直接失败避免无效等待。
@@ -134,6 +135,18 @@ TransferHandle handle = manager.upload(request, new TransferListenerAdapter() {
 handle.pause();   // 暂停（保留 UploadId 与已完成分片）
 handle.resume();  // 恢复（自动 ListParts 对账并跳过已完成分片）
 handle.cancel();  // 取消（中止 IO 并通知服务端 AbortMultipartUpload）
+
+// 6. 删除远端桶文件（已完成任务远端删除成功后再删本地记录）
+manager.deleteTask(handle.getTaskId(), true, new DeleteCallback() {
+    @Override
+    public void onSuccess() { }
+
+    @Override
+    public void onError(S3Exception error) { }
+});
+
+// 也可直接按 Bucket + ObjectKey 删除远端对象（404 / NoSuchKey 幂等视为成功）
+manager.deleteRemoteObject("minio", "smarteye-media", "videos/2026/demo.mp4", null);
 ```
 
 ---
@@ -145,7 +158,8 @@ flowchart TD
     A[宿主 App / Demo] --> B[S3TransferManager 公共门面]
     B --> C[TransferEngine 任务调度与多平台配置中心]
     C --> D[UploadTaskRunner 单任务状态机与并发分片]
-    D --> E[S3RestClient REST 接口封装与指数退避重试]
+    C -->|DeleteObject / 离线 Abort| E[S3RestClient REST 接口封装与指数退避重试]
+    D --> E
     E --> F[S3EndpointResolver 寻址风格转换]
     E --> G[AwsV4Signer SigV4 签名与流式 SHA-256]
     E --> H[FileSliceRequestBody RandomAccessFile 零 OOM 流式读取]
@@ -164,7 +178,9 @@ flowchart TD
 s3-protocol-file-transfer/
 ├── app/                                      # 可运行 Demo 应用（依赖 :s3-transfer-sdk）
 │   └── src/main/java/com/smarteye/s3transfer/demo/
-│       ├── MainActivity.java                 # 平台切换、12MB 测试文件、上传与实时日志
+│       ├── MainActivity.java                 # 平台切换、12MB 测试文件、上传、删除与实时日志
+│       ├── PlatformConfigStore.java          # 按平台独立持久化缓存配置（SharedPreferences）
+│       ├── ScrollableListView.java           # 嵌套 ScrollView 内可顺畅滑动的任务列表
 │       └── TaskListAdapter.java              # 持久化任务列表与暂停/恢复/取消/删除
 ├── s3-transfer-sdk/                          # 独立 SDK Library 模块（可打 AAR）
 │   ├── consumer-rules.pro                    # 下游混淆规则
@@ -181,6 +197,7 @@ s3-protocol-file-transfer/
 │       │   ├── TransferHandle.java           # 单任务控制句柄
 │       │   ├── TransferListener.java         # 状态与进度监听接口
 │       │   ├── TransferListenerAdapter.java  # 监听空实现适配器
+│       │   ├── DeleteCallback.java           # 远端对象删除结果回调
 │       │   ├── S3ErrorCode.java              # 统一错误码常量
 │       │   ├── S3Exception.java              # 结构化异常
 │       │   └── internal/                     # 内部协议与调度引擎
@@ -203,9 +220,10 @@ s3-protocol-file-transfer/
 `:app` 模块演示了 SDK 的全部主要能力（纯 Android 原生 Framework UI，零 AndroidX）：
 
 - 一键切换 **MinIO / AWS S3 / 阿里云 OSS / 腾讯云 COS / 自定义 S3** 预设参数（Endpoint、Region、Path-Style）。
+- 按平台独立持久化缓存配置（`SharedPreferences`，记住上次选中平台，切换与杀进程重启不丢失）。
 - 支持输入 AK / SK 及可选 STS SessionToken。
 - 支持 **选择本地文件**（`ACTION_OPEN_DOCUMENT`）或 **一键生成 12MB 测试文件**（自动切分为 `5MB + 5MB + 2MB` 共 3 个分片）。
-- 展示 SQLite 持久化任务列表，支持单任务 **暂停 / 恢复 / 取消 / 删除** 以及 **暂停全部**。
+- 任务列表支持嵌套顺畅滑动（`ScrollableListView`），支持单任务 **暂停 / 恢复 / 取消 / 删除** 以及 **暂停全部**；删除已完成任务时弹窗选择 **“同时删除远端文件”** 或 **“仅删本地记录”**。
 - 进程重启后自动加载历史任务记录，演示跨重启断点续传。
 
 ---

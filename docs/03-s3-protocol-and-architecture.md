@@ -175,7 +175,8 @@ flowchart TD
     A[宿主 App / Demo] --> B[S3TransferManager 公共门面]
     B --> C[TransferEngine 任务调度与配置中心]
     C --> D[UploadTaskRunner 单任务状态机与并发分片]
-    D --> E[S3RestClient REST 封装与指数退避重试]
+    C -->|DeleteObject / 离线 Abort| E[S3RestClient 7 个核心 REST 接口与指数退避重试]
+    D --> E
     E --> F[S3EndpointResolver 寻址风格转换]
     E --> G[AwsV4Signer SigV4 签名与流式 SHA-256]
     E --> H[FileSliceRequestBody RandomAccessFile 零 OOM 流式读取]
@@ -220,3 +221,10 @@ flowchart TD
 - 仅对**可重试错误**重试：网络 IO 异常、超时、HTTP `408 / 429 / 5xx`，以及 S3 XML 中的 `InternalError / SlowDown / ServiceUnavailable / RequestTimeout`。
 - 对 `403 SignatureDoesNotMatch`、`InvalidAccessKeyId`、`AccessDenied`、`NoSuchUpload` 等不可重试错误直接失败，避免无效重试拖慢反馈。
 - 退避策略：`300ms -> 600ms -> 1200ms ...`，并在等待期间每 50ms 检查暂停/取消标志。
+
+### 6. 远端对象删除（`DeleteObject`）与独立控制线程池
+- **协议细节**：发送标准 S3 `DELETE /bucket/key` 请求，空请求体携带 `x-amz-content-sha256: e3b0c44...b855`（`EMPTY_SHA256`）并经 SigV4 签名与指数退避重试；返回 `204 No Content`（或 2xx）表示成功，若返回 HTTP `404` 或 `NoSuchKey` 则按幂等语义视为已删除成功。
+- **独立 `controlExecutor` 线程池**：`TransferEngine` 的上传调度线程池 `taskExecutor` 限制为最大 3 个并发任务。远端删除（`DeleteObject`）与离线取消（`AbortMultipartUpload`）均提交至独立的 `controlExecutor`（`Executors.newCachedThreadPool()`）执行，避免控制类请求在大文件上传占满工作线程时被排队阻塞。
+- **`deleteTask(..., deleteRemoteObject = true)` 状态语义**：
+  - 任务状态为 `COMPLETED`：先调用 `DeleteObject`，**远端删除成功后才清理本地 SQLite 记录与缓存**；若远端删除失败或缺少配置，则保留本地记录并回调 `DeleteCallback.onError(...)` 以便用户重试。
+  - 任务未完成（`PENDING` / `WAITING` / `UPLOADING` / `PAUSED` / `FAILED`）：若任务活跃则请求取消（由 `UploadTaskRunner` 中止分片会话），否则在 `controlExecutor` 异步发送 `AbortMultipartUpload` 清理服务端碎片，同时立即删除本地记录并回调 `onSuccess()`。

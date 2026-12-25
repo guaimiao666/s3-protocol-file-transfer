@@ -150,6 +150,46 @@ public final class S3TransferManager {
     }
 
     /**
+     * 删除任务记录，并可选同时删除远端存储桶中的对象（或中止未完成的分片会话）。
+     *
+     * <p>若任务状态为 {@link TransferState#COMPLETED} 且 {@code deleteRemoteObject} 为 {@code true}，
+     * 会先调用 S3 {@code DeleteObject}；远端删除成功后才删除本地记录。</p>
+     */
+    public void deleteTask(String taskId, boolean deleteRemoteObject, DeleteCallback callback) {
+        engine.deleteTask(taskId, null, deleteRemoteObject, callback);
+    }
+
+    /**
+     * 删除任务记录，并可选同时删除远端存储桶中的对象（支持显式传入覆写配置）。
+     */
+    public void deleteTask(String taskId,
+                           S3Config overrideConfig,
+                           boolean deleteRemoteObject,
+                           DeleteCallback callback) {
+        engine.deleteTask(taskId, overrideConfig, deleteRemoteObject, callback);
+    }
+
+    /**
+     * 直接删除指定已注册平台存储桶中的远端对象（异步执行，404 / NoSuchKey 幂等视为成功）。
+     */
+    public void deleteRemoteObject(String configId,
+                                   String bucket,
+                                   String objectKey,
+                                   DeleteCallback callback) {
+        engine.deleteRemoteObject(configId, bucket, objectKey, callback);
+    }
+
+    /**
+     * 直接删除指定配置存储桶中的远端对象（异步执行，404 / NoSuchKey 幂等视为成功）。
+     */
+    public void deleteRemoteObject(S3Config config,
+                                   String bucket,
+                                   String objectKey,
+                                   DeleteCallback callback) {
+        engine.deleteRemoteObject(config, bucket, objectKey, callback);
+    }
+
+    /**
      * 查询指定任务的最新快照。
      */
     public TransferTask getTask(String taskId) {

@@ -407,6 +407,115 @@ public class S3TransferEngineTest {
         Assert.assertArrayEquals(content, fakeS3.objects.get("/test-bucket/retry.bin"));
     }
 
+    @Test
+    public void testDeleteCompletedTaskDeletesRemoteObject() throws Exception {
+        byte[] content = "delete-me".getBytes(StandardCharsets.UTF_8);
+        File file = writeTempFile("del.bin", content);
+
+        CountDownLatch uploadDone = new CountDownLatch(1);
+        AtomicReference<S3Exception> uploadErr = new AtomicReference<>();
+        TransferHandle handle = manager.upload(UploadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("del/file.bin")
+                .file(file)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                uploadDone.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                uploadErr.set(error);
+                uploadDone.countDown();
+            }
+        });
+
+        Assert.assertTrue(uploadDone.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(uploadErr.get());
+        Assert.assertTrue(fakeS3.objects.containsKey("/test-bucket/del/file.bin"));
+
+        CountDownLatch deleteDone = new CountDownLatch(1);
+        AtomicReference<S3Exception> deleteErr = new AtomicReference<>();
+        manager.deleteTask(handle.getTaskId(), true, new DeleteCallback() {
+            @Override
+            public void onSuccess() {
+                deleteDone.countDown();
+            }
+
+            @Override
+            public void onError(S3Exception error) {
+                deleteErr.set(error);
+                deleteDone.countDown();
+            }
+        });
+
+        Assert.assertTrue(deleteDone.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(deleteErr.get());
+        Assert.assertFalse(fakeS3.objects.containsKey("/test-bucket/del/file.bin"));
+        Assert.assertTrue(fakeS3.deletedObjectPaths.contains("/test-bucket/del/file.bin"));
+        Assert.assertNull(manager.getTask(handle.getTaskId()));
+        Assert.assertTrue(fakeS3.allRequestsSigned);
+    }
+
+    @Test
+    public void testDeleteRemoteObjectDirectAndIdempotent() throws Exception {
+        byte[] content = "delete-direct".getBytes(StandardCharsets.UTF_8);
+        File file = writeTempFile("direct.bin", content);
+
+        CountDownLatch uploadDone = new CountDownLatch(1);
+        manager.upload(UploadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("del/direct.bin")
+                .file(file)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                uploadDone.countDown();
+            }
+        });
+        Assert.assertTrue(uploadDone.await(10, TimeUnit.SECONDS));
+        Assert.assertTrue(fakeS3.objects.containsKey("/test-bucket/del/direct.bin"));
+
+        // 第一次删除：远端存在，返回 204
+        CountDownLatch del1 = new CountDownLatch(1);
+        AtomicReference<S3Exception> err1 = new AtomicReference<>();
+        manager.deleteRemoteObject("minio", "test-bucket", "del/direct.bin", new DeleteCallback() {
+            @Override
+            public void onSuccess() {
+                del1.countDown();
+            }
+
+            @Override
+            public void onError(S3Exception error) {
+                err1.set(error);
+                del1.countDown();
+            }
+        });
+        Assert.assertTrue(del1.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(err1.get());
+        Assert.assertFalse(fakeS3.objects.containsKey("/test-bucket/del/direct.bin"));
+
+        // 第二次删除：远端已不存在返回 404 NoSuchKey，应幂等视为成功
+        CountDownLatch del2 = new CountDownLatch(1);
+        AtomicReference<S3Exception> err2 = new AtomicReference<>();
+        manager.deleteRemoteObject("minio", "test-bucket", "del/direct.bin", new DeleteCallback() {
+            @Override
+            public void onSuccess() {
+                del2.countDown();
+            }
+
+            @Override
+            public void onError(S3Exception error) {
+                err2.set(error);
+                del2.countDown();
+            }
+        });
+        Assert.assertTrue(del2.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(err2.get());
+        Assert.assertTrue(fakeS3.allRequestsSigned);
+    }
+
     private File writeTempFile(String name, byte[] data) throws IOException {
         File f = new File(tempDir, name);
         try (FileOutputStream fos = new FileOutputStream(f)) {
@@ -426,6 +535,7 @@ public class S3TransferEngineTest {
         final ConcurrentHashMap<String, Map<Integer, byte[]>> multipartSessions = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Integer, AtomicInteger> uploadPartCalls = new ConcurrentHashMap<>();
         final List<String> abortedUploadIds = Collections.synchronizedList(new ArrayList<String>());
+        final List<String> deletedObjectPaths = Collections.synchronizedList(new ArrayList<String>());
         final AtomicInteger uploadIdSeq = new AtomicInteger(1);
         volatile boolean allRequestsSigned = true;
         volatile Runnable beforePart2Response;
@@ -531,6 +641,16 @@ public class S3TransferEngineTest {
                 multipartSessions.remove(uploadId);
                 abortedUploadIds.add(uploadId);
                 return new MockResponse().setResponseCode(204);
+            }
+
+            // DELETE /bucket/key -> DeleteObject
+            if ("DELETE".equals(method)) {
+                deletedObjectPaths.add(path);
+                if (objects.remove(path) != null) {
+                    return new MockResponse().setResponseCode(204);
+                }
+                return new MockResponse().setResponseCode(404)
+                        .setBody("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
             }
 
             // PUT /bucket/key -> PutObject

@@ -1,22 +1,28 @@
 package com.smarteye.s3transfer.demo;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.smarteye.s3transfer.DeleteCallback;
 import com.smarteye.s3transfer.S3Config;
 import com.smarteye.s3transfer.S3Credentials;
 import com.smarteye.s3transfer.S3CredentialsProvider;
@@ -24,6 +30,7 @@ import com.smarteye.s3transfer.S3Exception;
 import com.smarteye.s3transfer.S3Platform;
 import com.smarteye.s3transfer.S3TransferManager;
 import com.smarteye.s3transfer.TransferListener;
+import com.smarteye.s3transfer.TransferState;
 import com.smarteye.s3transfer.TransferTask;
 import com.smarteye.s3transfer.UploadRequest;
 
@@ -58,8 +65,11 @@ public class MainActivity extends Activity {
     private TextView tvLogs;
 
     private S3TransferManager transferManager;
+    private PlatformConfigStore configStore;
     private TaskListAdapter taskAdapter;
     private File selectedFile;
+    private S3Platform currentPlatform = S3Platform.MINIO;
+    private boolean isApplyingConfig = false;
     private final StringBuilder logBuffer = new StringBuilder();
     private int logLineCount = 0;
 
@@ -105,9 +115,17 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         transferManager = S3TransferManager.getInstance(this);
+        configStore = new PlatformConfigStore(this);
         initViews();
         bindPlatformSpinner();
+        attachConfigAutoSaveListeners();
         loadPersistedTasks();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        saveCurrentFormConfig();
     }
 
     private void initViews() {
@@ -139,7 +157,7 @@ public class MainActivity extends Activity {
             @Override
             public void onResume(TransferTask task) {
                 try {
-                    S3Config overrideConfig = buildCurrentConfig();
+                    S3Config overrideConfig = resolveConfigForTask(task);
                     String configId = task.getConfigId() != null ? task.getConfigId() : task.getPlatform().name().toLowerCase(Locale.US);
                     transferManager.registerConfig(configId, overrideConfig);
                     transferManager.resume(task.getTaskId(), overrideConfig, sharedListener);
@@ -156,10 +174,75 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onDelete(TransferTask task) {
-                transferManager.deleteTask(task.getTaskId());
-                loadPersistedTasks();
-                appendLog("已删除任务记录: " + task.getObjectKey());
+            public void onDelete(final TransferTask task) {
+                if (task.getState() == TransferState.COMPLETED) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("删除任务")
+                            .setMessage("目标对象: " + task.getBucket() + "/" + task.getObjectKey()
+                                    + "\n\n是否同时删除远端存储桶中的文件？")
+                            .setPositiveButton("同时删除远端文件", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    S3Config overrideConfig;
+                                    try {
+                                        overrideConfig = resolveConfigForTask(task);
+                                    } catch (IllegalArgumentException e) {
+                                        Toast.makeText(MainActivity.this,
+                                                "请先填好当前平台配置再删除远端文件: " + e.getMessage(),
+                                                Toast.LENGTH_LONG).show();
+                                        return;
+                                    }
+                                    appendLog("正在删除远端文件: " + task.getBucket() + "/" + task.getObjectKey());
+                                    transferManager.deleteTask(task.getTaskId(), overrideConfig, true, new DeleteCallback() {
+                                        @Override
+                                        public void onSuccess() {
+                                            loadPersistedTasks();
+                                            appendLog("已删除远端文件与本地记录: " + task.getObjectKey());
+                                            Toast.makeText(MainActivity.this, "已删除远端文件与本地记录", Toast.LENGTH_SHORT).show();
+                                        }
+
+                                        @Override
+                                        public void onError(S3Exception error) {
+                                            loadPersistedTasks();
+                                            appendLog("[DELETE ERROR] " + task.getObjectKey() + " "
+                                                    + error.getErrorCode() + ": " + error.getMessage());
+                                            Toast.makeText(MainActivity.this,
+                                                    "远端删除失败: " + error.getMessage(),
+                                                    Toast.LENGTH_LONG).show();
+                                        }
+                                    });
+                                }
+                            })
+                            .setNeutralButton("仅删本地记录", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    transferManager.deleteTask(task.getTaskId());
+                                    loadPersistedTasks();
+                                    appendLog("已仅删除本地记录: " + task.getObjectKey());
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                } else {
+                    S3Config overrideConfig = null;
+                    try {
+                        overrideConfig = resolveConfigForTask(task);
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                    transferManager.deleteTask(task.getTaskId(), overrideConfig, true, new DeleteCallback() {
+                        @Override
+                        public void onSuccess() {
+                            loadPersistedTasks();
+                            appendLog("已删除任务记录并清理远端未完成分片: " + task.getObjectKey());
+                        }
+
+                        @Override
+                        public void onError(S3Exception error) {
+                            loadPersistedTasks();
+                            appendLog("[DELETE ERROR] " + task.getObjectKey() + ": " + error.getMessage());
+                        }
+                    });
+                }
             }
         });
         lvTasks.setAdapter(taskAdapter);
@@ -200,10 +283,33 @@ public class MainActivity extends Activity {
                 this, android.R.layout.simple_spinner_item, labels);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spPlatform.setAdapter(adapter);
+
+        S3Platform lastPlatform = configStore.getLastPlatform();
+        int initialIndex = 0;
+        for (int i = 0; i < platforms.length; i++) {
+            if (platforms[i] == lastPlatform) {
+                initialIndex = i;
+                break;
+            }
+        }
+        currentPlatform = platforms[initialIndex];
+        spPlatform.setSelection(initialIndex, false);
+        applyPlatformConfig(configStore.load(currentPlatform));
+        if (configStore.hasSavedConfig(currentPlatform)) {
+            appendLog("已恢复上次保存的配置: " + currentPlatform.getDisplayName());
+        }
+
         spPlatform.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                applyPlatformPreset(platforms[position]);
+                S3Platform selected = platforms[position];
+                if (selected == currentPlatform) {
+                    return;
+                }
+                saveCurrentFormConfig();
+                currentPlatform = selected;
+                configStore.setLastPlatform(selected);
+                applyPlatformConfig(configStore.load(selected));
             }
 
             @Override
@@ -212,52 +318,94 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void applyPlatformPreset(S3Platform platform) {
-        cbPathStyle.setChecked(platform.isDefaultPathStyleAccess());
-        switch (platform) {
-            case MINIO:
-                etEndpoint.setText("http://10.0.2.2:9000");
-                etRegion.setText("us-east-1");
-                etBucket.setText("smarteye-demo");
-                break;
-            case AWS_S3:
-                etEndpoint.setText("https://s3.ap-southeast-1.amazonaws.com");
-                etRegion.setText("ap-southeast-1");
-                etBucket.setText("your-aws-bucket");
-                break;
-            case ALIYUN_OSS:
-                etEndpoint.setText("https://oss-cn-hangzhou.aliyuncs.com");
-                etRegion.setText("cn-hangzhou");
-                etBucket.setText("your-oss-bucket");
-                break;
-            case TENCENT_COS:
-                etEndpoint.setText("https://cos.ap-guangzhou.myqcloud.com");
-                etRegion.setText("ap-guangzhou");
-                etBucket.setText("your-bucket-1250000000");
-                break;
-            case CUSTOM:
-                etEndpoint.setText("https://your-s3-endpoint.example.com");
-                etRegion.setText("us-east-1");
-                etBucket.setText("your-bucket");
-                break;
+    private void attachConfigAutoSaveListeners() {
+        TextWatcher configWatcher = new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                saveCurrentFormConfig();
+            }
+        };
+        etEndpoint.addTextChangedListener(configWatcher);
+        etRegion.addTextChangedListener(configWatcher);
+        etBucket.addTextChangedListener(configWatcher);
+        etAccessKey.addTextChangedListener(configWatcher);
+        etSecretKey.addTextChangedListener(configWatcher);
+        etSessionToken.addTextChangedListener(configWatcher);
+        cbPathStyle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                saveCurrentFormConfig();
+            }
+        });
+    }
+
+    private void applyPlatformConfig(PlatformConfigStore.PlatformConfigRecord record) {
+        isApplyingConfig = true;
+        try {
+            cbPathStyle.setChecked(record.pathStyle);
+            etEndpoint.setText(record.endpoint);
+            etRegion.setText(record.region);
+            etBucket.setText(record.bucket);
+            etAccessKey.setText(record.accessKey);
+            etSecretKey.setText(record.secretKey);
+            etSessionToken.setText(record.sessionToken);
+        } finally {
+            isApplyingConfig = false;
         }
+    }
+
+    private PlatformConfigStore.PlatformConfigRecord readFormRecord(S3Platform platform) {
+        return new PlatformConfigStore.PlatformConfigRecord(
+                platform,
+                etEndpoint.getText().toString().trim(),
+                etRegion.getText().toString().trim(),
+                etBucket.getText().toString().trim(),
+                etAccessKey.getText().toString().trim(),
+                etSecretKey.getText().toString().trim(),
+                etSessionToken.getText().toString().trim(),
+                cbPathStyle.isChecked()
+        );
+    }
+
+    private void saveCurrentFormConfig() {
+        if (isApplyingConfig || configStore == null || currentPlatform == null) {
+            return;
+        }
+        configStore.save(readFormRecord(currentPlatform));
     }
 
     private void loadPersistedTasks() {
         taskAdapter.setTasks(transferManager.getAllTasks());
     }
 
-    private S3Config buildCurrentConfig() {
-        S3Platform platform = platforms[spPlatform.getSelectedItemPosition()];
-        String endpoint = etEndpoint.getText().toString().trim();
-        String region = etRegion.getText().toString().trim();
-        String bucket = etBucket.getText().toString().trim();
-        String ak = etAccessKey.getText().toString().trim();
-        String sk = etSecretKey.getText().toString().trim();
-        String token = etSessionToken.getText().toString().trim();
-        boolean pathStyle = cbPathStyle.isChecked();
+    private S3Config resolveConfigForTask(TransferTask task) {
+        if (task.getPlatform() != null
+                && task.getPlatform() != currentPlatform
+                && configStore.hasSavedConfig(task.getPlatform())) {
+            return buildS3Config(configStore.load(task.getPlatform()));
+        }
+        saveCurrentFormConfig();
+        return buildCurrentConfig();
+    }
 
-        final S3Credentials credentials = new S3Credentials(ak, sk, token.isEmpty() ? null : token);
+    private S3Config buildCurrentConfig() {
+        return buildS3Config(readFormRecord(currentPlatform));
+    }
+
+    private S3Config buildS3Config(PlatformConfigStore.PlatformConfigRecord record) {
+        final S3Credentials credentials = new S3Credentials(
+                record.accessKey,
+                record.secretKey,
+                record.sessionToken.isEmpty() ? null : record.sessionToken
+        );
         S3CredentialsProvider provider = new S3CredentialsProvider() {
             @Override
             public S3Credentials getCredentials() {
@@ -265,12 +413,12 @@ public class MainActivity extends Activity {
             }
         };
 
-        return new S3Config.Builder(platform)
-                .endpoint(endpoint)
-                .region(region)
-                .defaultBucket(bucket)
+        return new S3Config.Builder(record.platform)
+                .endpoint(record.endpoint)
+                .region(record.region)
+                .defaultBucket(record.bucket)
                 .credentialsProvider(provider)
-                .pathStyleAccess(pathStyle)
+                .pathStyleAccess(record.pathStyle)
                 .partSizeBytes(S3Config.DEFAULT_PART_SIZE_BYTES)
                 .multipartThresholdBytes(S3Config.DEFAULT_MULTIPART_THRESHOLD_BYTES)
                 .maxConcurrentParts(3)
@@ -284,7 +432,8 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            S3Platform platform = platforms[spPlatform.getSelectedItemPosition()];
+            saveCurrentFormConfig();
+            S3Platform platform = currentPlatform;
             String configId = platform.name().toLowerCase(Locale.US);
             S3Config config = buildCurrentConfig();
             transferManager.registerConfig(configId, config);

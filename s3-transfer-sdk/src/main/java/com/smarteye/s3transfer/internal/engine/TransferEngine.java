@@ -1,5 +1,6 @@
 package com.smarteye.s3transfer.internal.engine;
 
+import com.smarteye.s3transfer.DeleteCallback;
 import com.smarteye.s3transfer.S3Config;
 import com.smarteye.s3transfer.S3ErrorCode;
 import com.smarteye.s3transfer.S3Exception;
@@ -30,6 +31,7 @@ public final class TransferEngine {
     private final CallbackDispatcher dispatcher;
     private final S3RestClient restClient;
     private final ExecutorService taskExecutor;
+    private final ExecutorService controlExecutor;
 
     private final ConcurrentHashMap<String, S3Config> configs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, UploadTaskRunner> activeRunners = new ConcurrentHashMap<>();
@@ -42,6 +44,7 @@ public final class TransferEngine {
         this.dispatcher = dispatcher;
         this.restClient = new S3RestClient();
         this.taskExecutor = Executors.newFixedThreadPool(MAX_CONCURRENT_TASKS);
+        this.controlExecutor = Executors.newCachedThreadPool();
     }
 
     public void registerConfig(String configId, S3Config config) {
@@ -254,7 +257,7 @@ public final class TransferEngine {
         final S3Config config = resolveConfigForTask(task);
         if (uploadId != null && !uploadId.isEmpty() && config != null) {
             final TransferTask snapshot = task;
-            taskExecutor.execute(new Runnable() {
+            controlExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -295,6 +298,129 @@ public final class TransferEngine {
         metadataCache.remove(taskId);
         inlineConfigCache.remove(taskId);
         store.deleteTask(taskId);
+    }
+
+    public void deleteTask(final String taskId,
+                           final S3Config overrideConfig,
+                           boolean deleteRemoteObject,
+                           final DeleteCallback callback) {
+        if (taskId == null) {
+            emitDeleteSuccess(callback);
+            return;
+        }
+        if (!deleteRemoteObject) {
+            deleteTask(taskId);
+            emitDeleteSuccess(callback);
+            return;
+        }
+
+        final TransferTask task = getTask(taskId);
+        if (task == null) {
+            deleteTask(taskId);
+            emitDeleteSuccess(callback);
+            return;
+        }
+
+        final S3Config config = overrideConfig != null ? overrideConfig : resolveConfigForTask(task);
+        if (task.getState() == TransferState.COMPLETED) {
+            if (config == null) {
+                emitDeleteError(callback, new S3Exception(S3ErrorCode.CONFIG_NOT_FOUND,
+                        "找不到删除远端文件所需的 S3Config (configId=" + task.getConfigId() + ")"));
+                return;
+            }
+            controlExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        restClient.deleteObject(config, task.getBucket(), task.getObjectKey());
+                        listeners.remove(taskId);
+                        metadataCache.remove(taskId);
+                        inlineConfigCache.remove(taskId);
+                        store.deleteTask(taskId);
+                        emitDeleteSuccess(callback);
+                    } catch (S3Exception e) {
+                        emitDeleteError(callback, e);
+                    } catch (Throwable t) {
+                        emitDeleteError(callback, new S3Exception(
+                                S3ErrorCode.UNKNOWN, "删除远端文件异常: " + t.getMessage(), t));
+                    }
+                }
+            });
+            return;
+        }
+
+        UploadTaskRunner runner = activeRunners.get(taskId);
+        if (runner != null) {
+            runner.requestCancel();
+        } else {
+            final String uploadId = task.getUploadId();
+            if (uploadId != null && !uploadId.isEmpty() && config != null) {
+                controlExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            restClient.abortMultipartUpload(
+                                    config, task.getBucket(), task.getObjectKey(), uploadId);
+                        } catch (S3Exception e) {
+                            S3Log.w("删除任务时 AbortMultipartUpload 失败（忽略）: " + e.getMessage());
+                        }
+                    }
+                });
+            }
+        }
+        listeners.remove(taskId);
+        metadataCache.remove(taskId);
+        inlineConfigCache.remove(taskId);
+        store.deleteTask(taskId);
+        emitDeleteSuccess(callback);
+    }
+
+    public void deleteRemoteObject(String configId,
+                                   String bucket,
+                                   String objectKey,
+                                   DeleteCallback callback) {
+        S3Config config = getConfig(configId);
+        if (config == null) {
+            emitDeleteError(callback, new S3Exception(S3ErrorCode.CONFIG_NOT_FOUND,
+                    "未找到 configId 对应的配置: " + configId));
+            return;
+        }
+        deleteRemoteObject(config, bucket, objectKey, callback);
+    }
+
+    public void deleteRemoteObject(final S3Config config,
+                                   String bucket,
+                                   final String objectKey,
+                                   final DeleteCallback callback) {
+        if (config == null) {
+            emitDeleteError(callback, new S3Exception(S3ErrorCode.INVALID_ARGUMENT, "config 不能为空"));
+            return;
+        }
+        final String effectiveBucket = (bucket != null && !bucket.trim().isEmpty())
+                ? bucket.trim() : config.getDefaultBucket();
+        if (effectiveBucket == null || effectiveBucket.trim().isEmpty()) {
+            emitDeleteError(callback, new S3Exception(S3ErrorCode.INVALID_ARGUMENT,
+                    "必须在参数或 S3Config.defaultBucket 中指定 bucket"));
+            return;
+        }
+        if (objectKey == null || objectKey.trim().isEmpty()) {
+            emitDeleteError(callback, new S3Exception(S3ErrorCode.INVALID_ARGUMENT, "objectKey 不能为空"));
+            return;
+        }
+        controlExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    restClient.deleteObject(config, effectiveBucket, objectKey);
+                    emitDeleteSuccess(callback);
+                } catch (S3Exception e) {
+                    emitDeleteError(callback, e);
+                } catch (Throwable t) {
+                    emitDeleteError(callback, new S3Exception(
+                            S3ErrorCode.UNKNOWN, "删除远端文件异常: " + t.getMessage(), t));
+                }
+            }
+        });
     }
 
     public TransferTask getTask(String taskId) {
@@ -349,6 +475,7 @@ public final class TransferEngine {
     public void shutdown() {
         pauseAll();
         taskExecutor.shutdownNow();
+        controlExecutor.shutdownNow();
     }
 
     private S3Config resolveConfigForTask(TransferTask task) {
@@ -405,6 +532,28 @@ public final class TransferEngine {
                 public void run() {
                     listener.onStateChanged(task);
                     listener.onError(task, error);
+                }
+            });
+        }
+    }
+
+    private void emitDeleteSuccess(final DeleteCallback callback) {
+        if (callback != null) {
+            dispatcher.dispatch(new Runnable() {
+                @Override
+                public void run() {
+                    callback.onSuccess();
+                }
+            });
+        }
+    }
+
+    private void emitDeleteError(final DeleteCallback callback, final S3Exception error) {
+        if (callback != null) {
+            dispatcher.dispatch(new Runnable() {
+                @Override
+                public void run() {
+                    callback.onError(error);
                 }
             });
         }
