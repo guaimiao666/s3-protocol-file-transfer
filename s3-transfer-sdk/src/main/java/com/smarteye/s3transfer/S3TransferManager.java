@@ -1,0 +1,193 @@
+package com.smarteye.s3transfer;
+
+import android.content.Context;
+
+import com.smarteye.s3transfer.internal.engine.CallbackDispatcher;
+import com.smarteye.s3transfer.internal.engine.MainThreadDispatcher;
+import com.smarteye.s3transfer.internal.engine.TransferEngine;
+import com.smarteye.s3transfer.internal.store.SqliteTransferStore;
+import com.smarteye.s3transfer.internal.store.TransferStore;
+import com.smarteye.s3transfer.internal.util.S3Log;
+
+import java.util.List;
+
+/**
+ * 多平台 S3 协议文件传输管理器（SDK 对外主入口）。
+ *
+ * <p>支持同时注册多个 S3 兼容平台（MinIO、AWS S3、阿里云 OSS、腾讯云 COS 等），
+ * 提供大文件自动分片上传、SQLite 持久化断点续传、暂停/恢复、取消以及实时进度回调。</p>
+ *
+ * <p>典型用法：</p>
+ * <pre>{@code
+ * S3TransferManager manager = S3TransferManager.getInstance(context);
+ * manager.registerConfig("minio", S3Config.minio("http://192.168.1.10:9000", "ak", "sk")
+ *         .defaultBucket("videos")
+ *         .build());
+ *
+ * UploadRequest request = UploadRequest.newBuilder()
+ *         .configId("minio")
+ *         .objectKey("2026/demo.mp4")
+ *         .file(localFile)
+ *         .build();
+ * TransferHandle handle = manager.upload(request, listener);
+ * }</pre>
+ */
+public final class S3TransferManager {
+
+    private static volatile S3TransferManager instance;
+
+    private final TransferEngine engine;
+
+    /**
+     * 获取全局单例（使用 Android 原生 SQLite 持久化与主线程回调派发）。
+     */
+    public static S3TransferManager getInstance(Context context) {
+        if (context == null) {
+            throw new IllegalArgumentException("context 不能为空");
+        }
+        if (instance == null) {
+            synchronized (S3TransferManager.class) {
+                if (instance == null) {
+                    SqliteTransferStore store = new SqliteTransferStore(context.getApplicationContext());
+                    MainThreadDispatcher dispatcher = new MainThreadDispatcher();
+                    instance = new S3TransferManager(store, dispatcher);
+                }
+            }
+        }
+        return instance;
+    }
+
+    /**
+     * 自定义存储与回调派发器构造函数（适用于单元测试或高级自定义场景）。
+     */
+    public S3TransferManager(TransferStore store, CallbackDispatcher dispatcher) {
+        if (store == null) {
+            throw new IllegalArgumentException("store 不能为空");
+        }
+        if (dispatcher == null) {
+            throw new IllegalArgumentException("dispatcher 不能为空");
+        }
+        this.engine = new TransferEngine(store, dispatcher);
+    }
+
+    /**
+     * 注册一个 S3 平台配置（支持同时注册多个平台，通过 {@code configId} 区分）。
+     */
+    public S3TransferManager registerConfig(String configId, S3Config config) {
+        engine.registerConfig(configId, config);
+        return this;
+    }
+
+    /**
+     * 移除已注册的平台配置。
+     */
+    public void unregisterConfig(String configId) {
+        engine.unregisterConfig(configId);
+    }
+
+    /**
+     * 获取已注册的平台配置。
+     */
+    public S3Config getConfig(String configId) {
+        return engine.getConfig(configId);
+    }
+
+    /**
+     * 发起文件上传任务（异步执行）。
+     *
+     * @param request  上传请求参数。
+     * @param listener 状态与进度回调监听器（可传 {@code null}）。
+     * @return 任务控制句柄 {@link TransferHandle}。
+     */
+    public TransferHandle upload(UploadRequest request, TransferListener listener) {
+        if (request == null) {
+            throw new IllegalArgumentException("request 不能为空");
+        }
+        String taskId = engine.enqueueUpload(request, listener);
+        return new TransferHandle(taskId, this);
+    }
+
+    /**
+     * 暂停指定任务（立即中止当前网络 IO，保留 UploadId 与已完成分片以便后续续传）。
+     */
+    public void pause(String taskId) {
+        engine.pause(taskId);
+    }
+
+    /**
+     * 暂停全部活跃中的上传任务。
+     */
+    public void pauseAll() {
+        engine.pauseAll();
+    }
+
+    /**
+     * 恢复已暂停或失败的任务（复用已注册的 {@code configId} 对应配置）。
+     */
+    public void resume(String taskId, TransferListener listener) {
+        engine.resume(taskId, null, listener);
+    }
+
+    /**
+     * 恢复已暂停或失败的任务，并显式传入覆写配置（例如 App 重启后传入最新 STS 凭证）。
+     */
+    public void resume(String taskId, S3Config overrideConfig, TransferListener listener) {
+        engine.resume(taskId, overrideConfig, listener);
+    }
+
+    /**
+     * 取消任务（中止网络请求，并异步通知服务端执行 AbortMultipartUpload 清理碎片）。
+     */
+    public void cancel(String taskId) {
+        engine.cancel(taskId);
+    }
+
+    /**
+     * 删除本地任务记录（若任务正在上传，会先触发取消）。
+     */
+    public void deleteTask(String taskId) {
+        engine.deleteTask(taskId);
+    }
+
+    /**
+     * 查询指定任务的最新快照。
+     */
+    public TransferTask getTask(String taskId) {
+        return engine.getTask(taskId);
+    }
+
+    /**
+     * 查询本地持久化的全部任务（按创建时间倒序排列）。
+     */
+    public List<TransferTask> getAllTasks() {
+        return engine.getAllTasks();
+    }
+
+    /**
+     * 绑定或替换指定任务的监听器（例如页面重建后重新绑定）。
+     */
+    public void setListener(String taskId, TransferListener listener) {
+        engine.setListener(taskId, listener);
+    }
+
+    /**
+     * 解绑指定任务的监听器，避免内存泄漏。
+     */
+    public void removeListener(String taskId) {
+        engine.removeListener(taskId);
+    }
+
+    /**
+     * 开启或关闭 SDK 内部调试日志（默认开启）。
+     */
+    public void setLogEnabled(boolean enabled) {
+        S3Log.setEnabled(enabled);
+    }
+
+    /**
+     * 关闭调度器（通常仅在自定义实例或测试结束时调用）。
+     */
+    public void shutdown() {
+        engine.shutdown();
+    }
+}
