@@ -1,7 +1,7 @@
 package com.smarteye.s3transfer;
 
 /**
- * 上传任务快照模型（不可变）。
+ * 传输任务快照模型（不可变，上传与下载共用）。
  *
  * <p>所有回调与查询方法返回此对象的最新快照，避免多线程并发读写字段造成的数据不一致。</p>
  */
@@ -9,6 +9,7 @@ public final class TransferTask {
 
     private final String taskId;
     private final String configId;
+    private final TransferDirection direction;
     private final S3Platform platform;
     private final String endpoint;
     private final String region;
@@ -52,8 +53,38 @@ public final class TransferTask {
                         String errorMessage,
                         long createdAt,
                         long updatedAt) {
+        this(taskId, configId, TransferDirection.UPLOAD, platform, endpoint, region, bucket,
+                objectKey, localFilePath, contentType, fileSize, fileLastModified, uploadId,
+                partSize, totalParts, completedParts, uploadedBytes, state, eTag, errorCode,
+                errorMessage, createdAt, updatedAt);
+    }
+
+    public TransferTask(String taskId,
+                        String configId,
+                        TransferDirection direction,
+                        S3Platform platform,
+                        String endpoint,
+                        String region,
+                        String bucket,
+                        String objectKey,
+                        String localFilePath,
+                        String contentType,
+                        long fileSize,
+                        long fileLastModified,
+                        String uploadId,
+                        long partSize,
+                        int totalParts,
+                        int completedParts,
+                        long uploadedBytes,
+                        TransferState state,
+                        String eTag,
+                        String errorCode,
+                        String errorMessage,
+                        long createdAt,
+                        long updatedAt) {
         this.taskId = taskId;
         this.configId = configId;
+        this.direction = direction == null ? TransferDirection.UPLOAD : direction;
         this.platform = platform;
         this.endpoint = endpoint;
         this.region = region;
@@ -82,6 +113,10 @@ public final class TransferTask {
 
     public String getConfigId() {
         return configId;
+    }
+
+    public TransferDirection getDirection() {
+        return direction;
     }
 
     public S3Platform getPlatform() {
@@ -140,6 +175,11 @@ public final class TransferTask {
         return uploadedBytes;
     }
 
+    /** 返回已传输字节数（上传与下载任务均适用，等价于 {@link #getUploadedBytes()}）。 */
+    public long getTransferredBytes() {
+        return uploadedBytes;
+    }
+
     public TransferState getState() {
         return state;
     }
@@ -165,7 +205,7 @@ public final class TransferTask {
     }
 
     /**
-     * 计算上传进度百分比（0 ~ 100）。
+     * 计算传输进度百分比（0 ~ 100）。
      */
     public int getProgressPercent() {
         if (state == TransferState.COMPLETED) {
@@ -193,20 +233,41 @@ public final class TransferTask {
                                  String newErrorCode,
                                  String newErrorMessage,
                                  long newUpdatedAt) {
+        return copyWithMetadata(newState, newUploadId, fileSize, contentType, partSize,
+                newTotalParts, newCompletedParts, newUploadedBytes, newETag, newErrorCode,
+                newErrorMessage, newUpdatedAt);
+    }
+
+    /**
+     * 复制当前快照并同步更新状态与远端对象元信息（主要用于下载任务 HeadObject 之后）。
+     */
+    public TransferTask copyWithMetadata(TransferState newState,
+                                         String newUploadId,
+                                         long newFileSize,
+                                         String newContentType,
+                                         long newPartSize,
+                                         int newTotalParts,
+                                         int newCompletedParts,
+                                         long newUploadedBytes,
+                                         String newETag,
+                                         String newErrorCode,
+                                         String newErrorMessage,
+                                         long newUpdatedAt) {
         return new TransferTask(
                 taskId,
                 configId,
+                direction,
                 platform,
                 endpoint,
                 region,
                 bucket,
                 objectKey,
                 localFilePath,
-                contentType,
-                fileSize,
+                newContentType,
+                newFileSize,
                 fileLastModified,
                 newUploadId,
-                partSize,
+                newPartSize,
                 newTotalParts,
                 newCompletedParts,
                 newUploadedBytes,
@@ -223,6 +284,7 @@ public final class TransferTask {
     public String toString() {
         return "TransferTask{" +
                 "taskId='" + taskId + '\'' +
+                ", direction=" + direction +
                 ", platform=" + platform +
                 ", bucket='" + bucket + '\'' +
                 ", objectKey='" + objectKey + '\'' +

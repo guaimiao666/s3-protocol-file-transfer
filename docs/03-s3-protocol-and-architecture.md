@@ -174,17 +174,21 @@ sequenceDiagram
 flowchart TD
     A[宿主 App / Demo] --> B[S3TransferManager 公共门面]
     B --> C[TransferEngine 任务调度与配置中心]
-    C --> D[UploadTaskRunner 单任务状态机与并发分片]
-    C -->|DeleteObject / 离线 Abort| E[S3RestClient 7 个核心 REST 接口与指数退避重试]
+    C --> D[UploadTaskRunner 上传状态机与并发分片]
+    C --> L[DownloadTaskRunner 下载状态机与并发 Range]
+    C -->|ListObjectsV2 / DeleteObject / 离线 Abort| E[S3RestClient 10 个核心 REST 接口与指数退避重试]
     D --> E
+    L --> E
     E --> F[S3EndpointResolver 寻址风格转换]
     E --> G[AwsV4Signer SigV4 签名与流式 SHA-256]
     E --> H[FileSliceRequestBody RandomAccessFile 零 OOM 流式读取]
     E --> I[S3XmlParser XML 解析与构造]
-    C --> J[SqliteTransferStore 断点元数据持久化]
+    C --> J[SqliteTransferStore 断点元数据持久化 v2]
     D --> J
+    L --> J
     C --> K[MainThreadDispatcher UI 线程回调派发]
     D --> K
+    L --> K
 ```
 
 ### 1. 零 OOM 大文件分片读取（`FileSliceRequestBody`）
@@ -204,7 +208,7 @@ flowchart TD
 ### 3. SQLite 断点表设计与安全性（`SqliteTransferStore`）
 数据库文件：`smarteye_s3_transfer.db`，包含两张表：
 
-- **`s3_transfer_tasks`**：记录任务元信息（`task_id`、`config_id`、`platform`、`endpoint`、`region`、`bucket`、`object_key`、`local_file_path`、`file_size`、`file_last_modified`、`upload_id`、`part_size`、`total_parts`、`completed_parts`、`uploaded_bytes`、`state`、`etag`、`error_code`、`error_message`、`created_at`、`updated_at`）。
+- **`s3_transfer_tasks`**：记录任务元信息（`task_id`、`config_id`、`direction`、`platform`、`endpoint`、`region`、`bucket`、`object_key`、`local_file_path`、`file_size`、`file_last_modified`、`upload_id`、`part_size`、`total_parts`、`completed_parts`、`uploaded_bytes`、`state`、`etag`、`error_code`、`error_message`、`created_at`、`updated_at`）。（Schema v2 通过 `ALTER TABLE` 平滑升级 `direction` 列，默认 `'UPLOAD'`。）
 - **`s3_transfer_parts`**：记录每个分片的偏移量、长度、状态与服务端返回的 `etag`（联合主键 `(task_id, part_number)`）。
 
 **两项安全保障**：
@@ -227,4 +231,44 @@ flowchart TD
 - **独立 `controlExecutor` 线程池**：`TransferEngine` 的上传调度线程池 `taskExecutor` 限制为最大 3 个并发任务。远端删除（`DeleteObject`）与离线取消（`AbortMultipartUpload`）均提交至独立的 `controlExecutor`（`Executors.newCachedThreadPool()`）执行，避免控制类请求在大文件上传占满工作线程时被排队阻塞。
 - **`deleteTask(..., deleteRemoteObject = true)` 状态语义**：
   - 任务状态为 `COMPLETED`：先调用 `DeleteObject`，**远端删除成功后才清理本地 SQLite 记录与缓存**；若远端删除失败或缺少配置，则保留本地记录并回调 `DeleteCallback.onError(...)` 以便用户重试。
-  - 任务未完成（`PENDING` / `WAITING` / `UPLOADING` / `PAUSED` / `FAILED`）：若任务活跃则请求取消（由 `UploadTaskRunner` 中止分片会话），否则在 `controlExecutor` 异步发送 `AbortMultipartUpload` 清理服务端碎片，同时立即删除本地记录并回调 `onSuccess()`。
+  - 任务未完成（`PENDING` / `WAITING` / `UPLOADING` / `DOWNLOADING` / `PAUSED` / `FAILED`）：若任务活跃则调用 `TaskRunner.requestDelete()`（先置位删除标记并解绑监听器，再中断网络 IO、清理远端分片或本地 `.s3tmp`，且禁止后续回调回写 `CANCELED` 到 SQLite，防止已删除记录“复活”）；非活跃任务则由上传在 `controlExecutor` 异步发送 `AbortMultipartUpload` 清理服务端碎片、下载直接删除 `.s3tmp`，同时立即删除本地记录并回调 `onSuccess()`。
+
+### 7. 大文件并发 Range 分片下载（`DownloadTaskRunner`）
+```mermaid
+sequenceDiagram
+    participant App as Android App
+    participant SDK as DownloadTaskRunner
+    participant DB as SQLite v2
+    participant S3 as S3 兼容平台
+
+    App->>SDK: download(objectKey, destFile)
+    SDK->>S3: 1. HEAD /bucket/key (HeadObject)
+    S3-->>SDK: 200 Content-Length, ETag, Accept-Ranges
+    Note over SDK: 若续传时发现远端 ETag 或 size 变更，清理旧 .s3tmp 与分片记录重下
+
+    alt 文件大小 <= 阈值 或 不支持 Range
+        SDK->>S3: 2. GET /bucket/key (单流写入 .s3tmp)
+    else 大文件且支持 Range
+        SDK->>DB: 预分配 .s3tmp 并初始化分片表
+        par 并发 Range 下载 (默认 3 并发)
+            SDK->>S3: 2. GET Range: bytes=0-5242879
+            S3-->>SDK: 206 Partial Content
+            SDK->>DB: 标记分片 1 = COMPLETED
+        and
+            SDK->>S3: 2. GET Range: bytes=5242880-10485759
+            S3-->>SDK: 206 Partial Content
+            SDK->>DB: 标记分片 2 = COMPLETED
+        end
+    end
+
+    SDK->>SDK: 3. 全部分片完成后原子 rename .s3tmp -> destFile (失败回退流式拷贝)
+    SDK->>DB: 更新 task = COMPLETED，清理分片行
+    SDK-->>App: 主线程回调 onCompleted(task)
+```
+- **零 OOM 流式写入**：使用固定 `32KB` 缓冲区边读网络流边通过 `RandomAccessFile.seek(offset)` 写入目标区间；若单分片下载字节数与预期不符则抛出可重试网络异常重新拉取该分片。
+- **临时文件保护**：下载过程全部写入 `<destFile>.s3tmp`，仅在全部分片校验完毕后才原子提交到最终目标路径，避免半成品文件污染业务目录。
+- **断点与变更检测**：暂停或进程被杀后保留 `.s3tmp` 与 SQLite 已完成分片；恢复时先 `HEAD` 校验远端 `size` 与 `ETag` 并严格检查 `tempFile.length() == meta.contentLength`，一致则跳过已完成分片续传，变更或尺寸异常则自动清理重下；若服务端未返回 `ETag`，分片完成标记自动使用占位值 `"DOWNLOADED"` 以保证续传校验正常通过。
+
+### 8. 存储桶对象列举（`ListObjectsV2`）
+- 发送 `GET /bucket?list-type=2`（可选 `prefix`、`max-keys`、`continuation-token`），携带 `EMPTY_SHA256` 经 SigV4 签名并在独立 `controlExecutor` 上异步执行。
+- `S3XmlParser.parseListObjectsV2()` 使用原生 DOM 解析 `<ListBucketResult>` 中的 `<Contents>`、`<IsTruncated>` 和 `<NextContinuationToken>`（兼容带 XML 命名空间的响应并禁用外部实体防 XXE）。

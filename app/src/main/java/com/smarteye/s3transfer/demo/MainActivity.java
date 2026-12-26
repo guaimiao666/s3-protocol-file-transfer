@@ -23,12 +23,17 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.smarteye.s3transfer.DeleteCallback;
+import com.smarteye.s3transfer.DownloadRequest;
+import com.smarteye.s3transfer.ListObjectsCallback;
+import com.smarteye.s3transfer.ListObjectsResult;
 import com.smarteye.s3transfer.S3Config;
 import com.smarteye.s3transfer.S3Credentials;
 import com.smarteye.s3transfer.S3CredentialsProvider;
 import com.smarteye.s3transfer.S3Exception;
+import com.smarteye.s3transfer.S3ObjectInfo;
 import com.smarteye.s3transfer.S3Platform;
 import com.smarteye.s3transfer.S3TransferManager;
+import com.smarteye.s3transfer.TransferDirection;
 import com.smarteye.s3transfer.TransferListener;
 import com.smarteye.s3transfer.TransferState;
 import com.smarteye.s3transfer.TransferTask;
@@ -38,14 +43,19 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * SmartEye S3 多平台文件传输 SDK Demo 页面。
  *
- * <p>演示：多平台切换（MinIO / AWS S3 / 阿里云 OSS / 腾讯云 COS / 自定义 S3）、
- * 12MB 测试文件一键分片上传、暂停/恢复/取消、以及进程重启后的任务列表加载与续传。</p>
+ * <p>演示：多平台切换与配置持久化（MinIO / AWS S3 / 阿里云 OSS / 腾讯云 COS / 自定义 S3）、
+ * 12MB 测试文件一键分片上传、桶文件列表浏览（ListObjectsV2）、文件下载与 Range 分片续传、
+ * 暂停/恢复/取消、远端对象删除以及进程重启后的任务列表加载与续传。</p>
  */
 public class MainActivity extends Activity {
 
@@ -72,6 +82,7 @@ public class MainActivity extends Activity {
     private boolean isApplyingConfig = false;
     private final StringBuilder logBuffer = new StringBuilder();
     private int logLineCount = 0;
+    private final Set<String> boundTaskIds = new HashSet<>();
 
     private final S3Platform[] platforms = new S3Platform[]{
             S3Platform.MINIO,
@@ -84,6 +95,9 @@ public class MainActivity extends Activity {
     private final TransferListener sharedListener = new TransferListener() {
         @Override
         public void onStateChanged(TransferTask task) {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             taskAdapter.upsertTask(task);
             appendLog("[" + task.getState().name() + "] " + task.getObjectKey()
                     + " parts=" + task.getCompletedParts() + "/" + task.getTotalParts());
@@ -91,21 +105,38 @@ public class MainActivity extends Activity {
 
         @Override
         public void onProgressChanged(TransferTask task, long uploadedBytes, long totalBytes) {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             taskAdapter.upsertTask(task);
         }
 
         @Override
         public void onCompleted(TransferTask task) {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             taskAdapter.upsertTask(task);
-            appendLog("[COMPLETED] " + task.getObjectKey() + " ETag=" + task.getETag());
-            Toast.makeText(MainActivity.this, "上传完成: " + task.getObjectKey(), Toast.LENGTH_SHORT).show();
+            if (task.getDirection() == TransferDirection.DOWNLOAD) {
+                appendLog("[DOWNLOAD COMPLETED] " + task.getObjectKey() + " -> " + task.getLocalFilePath());
+                Toast.makeText(MainActivity.this,
+                        "下载完成: " + new File(task.getLocalFilePath()).getName(),
+                        Toast.LENGTH_SHORT).show();
+            } else {
+                appendLog("[COMPLETED] " + task.getObjectKey() + " ETag=" + task.getETag());
+                Toast.makeText(MainActivity.this, "上传完成: " + task.getObjectKey(), Toast.LENGTH_SHORT).show();
+            }
         }
 
         @Override
         public void onError(TransferTask task, S3Exception error) {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             taskAdapter.upsertTask(task);
-            appendLog("[ERROR] " + task.getObjectKey() + " " + error.getErrorCode() + ": " + error.getMessage());
-            Toast.makeText(MainActivity.this, "上传失败: " + error.getMessage(), Toast.LENGTH_LONG).show();
+            String action = task.getDirection() == TransferDirection.DOWNLOAD ? "下载" : "上传";
+            appendLog("[ERROR] " + action + " " + task.getObjectKey() + " " + error.getErrorCode() + ": " + error.getMessage());
+            Toast.makeText(MainActivity.this, action + "失败: " + error.getMessage(), Toast.LENGTH_LONG).show();
         }
     };
 
@@ -128,6 +159,15 @@ public class MainActivity extends Activity {
         saveCurrentFormConfig();
     }
 
+    @Override
+    protected void onDestroy() {
+        for (String taskId : boundTaskIds) {
+            transferManager.removeListener(taskId);
+        }
+        boundTaskIds.clear();
+        super.onDestroy();
+    }
+
     private void initViews() {
         spPlatform = findViewById(R.id.sp_platform);
         etEndpoint = findViewById(R.id.et_endpoint);
@@ -144,6 +184,8 @@ public class MainActivity extends Activity {
         Button btnPickFile = findViewById(R.id.btn_pick_file);
         Button btnCreateSample = findViewById(R.id.btn_create_sample);
         Button btnUpload = findViewById(R.id.btn_upload);
+        Button btnBrowseBucket = findViewById(R.id.btn_browse_bucket);
+        Button btnDownload = findViewById(R.id.btn_download);
         Button btnPauseAll = findViewById(R.id.btn_pause_all);
         ListView lvTasks = findViewById(R.id.lv_tasks);
 
@@ -160,6 +202,7 @@ public class MainActivity extends Activity {
                     S3Config overrideConfig = resolveConfigForTask(task);
                     String configId = task.getConfigId() != null ? task.getConfigId() : task.getPlatform().name().toLowerCase(Locale.US);
                     transferManager.registerConfig(configId, overrideConfig);
+                    boundTaskIds.add(task.getTaskId());
                     transferManager.resume(task.getTaskId(), overrideConfig, sharedListener);
                     appendLog("请求恢复: " + task.getObjectKey());
                 } catch (IllegalArgumentException e) {
@@ -175,7 +218,35 @@ public class MainActivity extends Activity {
 
             @Override
             public void onDelete(final TransferTask task) {
-                if (task.getState() == TransferState.COMPLETED) {
+                if (task.getDirection() == TransferDirection.DOWNLOAD
+                        && task.getState() == TransferState.COMPLETED) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("删除下载记录")
+                            .setMessage("本地文件: " + task.getLocalFilePath()
+                                    + "\n\n是否同时删除已下载到本地的文件？（不会删除远端桶文件）")
+                            .setPositiveButton("删除本地文件及记录", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    File local = new File(task.getLocalFilePath());
+                                    if (local.exists()) {
+                                        local.delete();
+                                    }
+                                    transferManager.deleteTask(task.getTaskId());
+                                    loadPersistedTasks();
+                                    appendLog("已删除本地下载文件与记录: " + local.getName());
+                                }
+                            })
+                            .setNeutralButton("仅删任务记录", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    transferManager.deleteTask(task.getTaskId());
+                                    loadPersistedTasks();
+                                    appendLog("已仅删除下载任务记录: " + task.getObjectKey());
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                } else if (task.getState() == TransferState.COMPLETED) {
                     new AlertDialog.Builder(MainActivity.this)
                             .setTitle("删除任务")
                             .setMessage("目标对象: " + task.getBucket() + "/" + task.getObjectKey()
@@ -196,6 +267,9 @@ public class MainActivity extends Activity {
                                     transferManager.deleteTask(task.getTaskId(), overrideConfig, true, new DeleteCallback() {
                                         @Override
                                         public void onSuccess() {
+                                            if (isFinishing() || isDestroyed()) {
+                                                return;
+                                            }
                                             loadPersistedTasks();
                                             appendLog("已删除远端文件与本地记录: " + task.getObjectKey());
                                             Toast.makeText(MainActivity.this, "已删除远端文件与本地记录", Toast.LENGTH_SHORT).show();
@@ -203,6 +277,9 @@ public class MainActivity extends Activity {
 
                                         @Override
                                         public void onError(S3Exception error) {
+                                            if (isFinishing() || isDestroyed()) {
+                                                return;
+                                            }
                                             loadPersistedTasks();
                                             appendLog("[DELETE ERROR] " + task.getObjectKey() + " "
                                                     + error.getErrorCode() + ": " + error.getMessage());
@@ -229,15 +306,24 @@ public class MainActivity extends Activity {
                         overrideConfig = resolveConfigForTask(task);
                     } catch (IllegalArgumentException ignored) {
                     }
+                    final boolean isDownload = task.getDirection() == TransferDirection.DOWNLOAD;
                     transferManager.deleteTask(task.getTaskId(), overrideConfig, true, new DeleteCallback() {
                         @Override
                         public void onSuccess() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
                             loadPersistedTasks();
-                            appendLog("已删除任务记录并清理远端未完成分片: " + task.getObjectKey());
+                            appendLog(isDownload
+                                    ? "已删除下载任务并清理临时文件: " + task.getObjectKey()
+                                    : "已删除任务记录并清理远端未完成分片: " + task.getObjectKey());
                         }
 
                         @Override
                         public void onError(S3Exception error) {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
                             loadPersistedTasks();
                             appendLog("[DELETE ERROR] " + task.getObjectKey() + ": " + error.getMessage());
                         }
@@ -263,6 +349,18 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 startUpload();
+            }
+        });
+        btnBrowseBucket.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openBucketBrowserDialog(null);
+            }
+        });
+        btnDownload.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startDownload();
             }
         });
         btnPauseAll.setOnClickListener(new View.OnClickListener() {
@@ -452,11 +550,180 @@ public class MainActivity extends Activity {
                     .putMetadata("source", "smarteye-demo")
                     .build();
 
-            transferManager.upload(request, sharedListener);
+            boundTaskIds.add(transferManager.upload(request, sharedListener).getTaskId());
             appendLog("已提交上传: " + objectKey + " (" + platform.getDisplayName() + ")");
         } catch (IllegalArgumentException e) {
             Toast.makeText(this, "配置错误: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    private void startDownload() {
+        startDownloadForKey(etObjectKey.getText().toString().trim());
+    }
+
+    private void startDownloadForKey(String rawObjectKey) {
+        String objectKey = rawObjectKey == null ? "" : rawObjectKey.trim();
+        while (objectKey.startsWith("/")) {
+            objectKey = objectKey.substring(1);
+        }
+        if (objectKey.isEmpty()) {
+            Toast.makeText(this, "请输入要下载的 ObjectKey", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (objectKey.endsWith("/")) {
+            Toast.makeText(this, "目录对象不可直接下载，请输入具体文件路径", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            saveCurrentFormConfig();
+            S3Platform platform = currentPlatform;
+            String configId = platform.name().toLowerCase(Locale.US);
+            S3Config config = buildCurrentConfig();
+            transferManager.registerConfig(configId, config);
+
+            File baseDir = getExternalFilesDir(null);
+            if (baseDir == null) {
+                baseDir = getCacheDir();
+            }
+            File downloadDir = new File(baseDir, "s3_downloads");
+            if (!downloadDir.exists()) {
+                downloadDir.mkdirs();
+            }
+            String fileName = objectKey;
+            int slash = fileName.lastIndexOf('/');
+            if (slash >= 0 && slash < fileName.length() - 1) {
+                fileName = fileName.substring(slash + 1);
+            }
+            if (fileName.trim().isEmpty()) {
+                fileName = "download_" + System.currentTimeMillis() + ".bin";
+            }
+            File destFile = new File(downloadDir, fileName);
+
+            DownloadRequest request = DownloadRequest.newBuilder()
+                    .configId(configId)
+                    .bucket(config.getDefaultBucket())
+                    .objectKey(objectKey)
+                    .destinationFile(destFile)
+                    .overwrite(true)
+                    .build();
+
+            boundTaskIds.add(transferManager.download(request, sharedListener).getTaskId());
+            appendLog("已提交下载: " + objectKey + " -> " + destFile.getAbsolutePath());
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "配置错误: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openBucketBrowserDialog(final String continuationToken) {
+        final S3Config config;
+        final String bucket;
+        try {
+            saveCurrentFormConfig();
+            config = buildCurrentConfig();
+            bucket = config.getDefaultBucket();
+            if (bucket == null || bucket.trim().isEmpty()) {
+                Toast.makeText(this, "请先填写 Bucket 名称", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String configId = currentPlatform.name().toLowerCase(Locale.US);
+            transferManager.registerConfig(configId, config);
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "配置错误: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        appendLog("正在拉取桶文件列表: " + bucket + (continuationToken != null ? " (下一页)" : ""));
+        transferManager.listObjects(config, bucket, null, 100, continuationToken, new ListObjectsCallback() {
+            @Override
+            public void onSuccess(final ListObjectsResult result) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                final List<S3ObjectInfo> files = new ArrayList<>();
+                for (S3ObjectInfo obj : result.getObjects()) {
+                    if (obj.getKey().endsWith("/") && obj.getSize() == 0L) {
+                        continue;
+                    }
+                    files.add(obj);
+                }
+                if (files.isEmpty()) {
+                    appendLog("桶内暂无可下载文件: " + bucket);
+                    Toast.makeText(MainActivity.this, "桶内暂无可下载文件", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
+                String[] labels = new String[files.size()];
+                for (int i = 0; i < files.size(); i++) {
+                    S3ObjectInfo info = files.get(i);
+                    String line = info.getKey() + "\n" + formatBytes(info.getSize());
+                    String lastModified = info.getLastModified();
+                    if (lastModified != null && !lastModified.isEmpty()) {
+                        String shortTime = lastModified.length() >= 19
+                                ? lastModified.substring(0, 19).replace('T', ' ')
+                                : lastModified;
+                        line += " · " + shortTime;
+                    }
+                    labels[i] = line;
+                }
+
+                AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("桶文件列表 (" + bucket + ", " + files.size() + " 项)")
+                        .setItems(labels, new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                S3ObjectInfo chosen = files.get(which);
+                                etObjectKey.setText(chosen.getKey());
+                                startDownloadForKey(chosen.getKey());
+                            }
+                        })
+                        .setNeutralButton("刷新", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                openBucketBrowserDialog(null);
+                            }
+                        })
+                        .setNegativeButton("关闭", null);
+
+                if (result.isTruncated() && result.getNextContinuationToken() != null) {
+                    builder.setPositiveButton("下一页", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            openBucketBrowserDialog(result.getNextContinuationToken());
+                        }
+                    });
+                }
+
+                appendLog("已加载桶文件列表: " + files.size() + " 项"
+                        + (result.isTruncated() ? "（还有更多）" : ""));
+                builder.show();
+            }
+
+            @Override
+            public void onError(S3Exception error) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                appendLog("[LIST ERROR] " + bucket + " " + error.getErrorCode() + ": " + error.getMessage());
+                Toast.makeText(MainActivity.this,
+                        "拉取桶文件列表失败: " + error.getMessage(),
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024L) {
+            return bytes + " B";
+        }
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) {
+            return String.format(Locale.US, "%.1f KB", kb);
+        }
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) {
+            return String.format(Locale.US, "%.2f MB", mb);
+        }
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0);
     }
 
     private void openDocumentPicker() {

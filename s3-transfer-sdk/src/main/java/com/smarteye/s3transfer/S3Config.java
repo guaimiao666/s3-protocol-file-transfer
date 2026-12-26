@@ -13,10 +13,10 @@ public final class S3Config {
     /** S3 协议规范要求除最后一片外的最小分片大小：5 MB。 */
     public static final long DEFAULT_PART_SIZE_BYTES = 5L * 1024L * 1024L;
 
-    /** 默认触发分片上传的文件大小阈值：5 MB。 */
+    /** 默认触发分片传输（上传/下载）的文件大小阈值：5 MB。 */
     public static final long DEFAULT_MULTIPART_THRESHOLD_BYTES = 5L * 1024L * 1024L;
 
-    /** 默认分片并发上传线程数。 */
+    /** 默认单任务分片并发上传/下载线程数。 */
     public static final int DEFAULT_MAX_CONCURRENT_PARTS = 3;
 
     /** 最大允许的单任务分片并发数。 */
@@ -281,7 +281,7 @@ public final class S3Config {
             return this;
         }
 
-        /** 设置默认 Bucket 名称；若 UploadRequest 中未单独指定 Bucket 则使用此值。 */
+        /** 设置默认 Bucket 名称；若 UploadRequest / DownloadRequest 中未单独指定 Bucket 则使用此值。 */
         public Builder defaultBucket(String defaultBucket) {
             this.defaultBucket = defaultBucket;
             return this;
@@ -328,13 +328,13 @@ public final class S3Config {
             return this;
         }
 
-        /** 设置触发分片上传的文件大小阈值（字节）。文件小于等于该值时使用单次 PUT 上传。 */
+        /** 设置触发分片传输的文件大小阈值（字节）。上传小于等于该值走单次 PUT，下载小于等于该值或不支持 Range 走单流 GET。 */
         public Builder multipartThresholdBytes(long multipartThresholdBytes) {
             this.multipartThresholdBytes = multipartThresholdBytes;
             return this;
         }
 
-        /** 设置单任务分片并发上传数（范围 1..8，默认 3）。 */
+        /** 设置单任务分片并发上传/下载数（范围 1..8，默认 3）。 */
         public Builder maxConcurrentParts(int maxConcurrentParts) {
             this.maxConcurrentParts = maxConcurrentParts;
             return this;

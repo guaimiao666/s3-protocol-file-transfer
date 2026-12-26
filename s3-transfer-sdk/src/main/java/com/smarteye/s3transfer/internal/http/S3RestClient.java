@@ -1,5 +1,6 @@
 package com.smarteye.s3transfer.internal.http;
 
+import com.smarteye.s3transfer.ListObjectsResult;
 import com.smarteye.s3transfer.S3Config;
 import com.smarteye.s3transfer.S3Credentials;
 import com.smarteye.s3transfer.S3ErrorCode;
@@ -10,7 +11,9 @@ import com.smarteye.s3transfer.internal.util.S3Log;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,7 +31,7 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * 轻量 S3 REST 客户端，封装 6 个核心上传/分片接口与指数退避重试机制。
+ * 轻量 S3 REST 客户端，封装 10 个核心 S3 REST 接口（上传、分片、下载、列举、删除）与指数退避重试机制。
  */
 public final class S3RestClient {
 
@@ -39,6 +42,22 @@ public final class S3RestClient {
         void unregisterCall(Call call);
     }
 
+    /** 服务端 HeadObject 返回的对象元信息。 */
+    public static final class ObjectMetadata {
+        public final long contentLength;
+        public final String eTag;
+        public final String contentType;
+        public final boolean supportsRange;
+
+        public ObjectMetadata(long contentLength, String eTag, String contentType, boolean supportsRange) {
+            this.contentLength = contentLength;
+            this.eTag = eTag;
+            this.contentType = contentType;
+            this.supportsRange = supportsRange;
+        }
+    }
+
+    private static final int DOWNLOAD_BUFFER_SIZE = 32 * 1024;
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final MediaType XML_MEDIA_TYPE = MediaType.parse("application/xml; charset=utf-8");
     private static final long INITIAL_RETRY_BACKOFF_MS = 300L;
@@ -254,6 +273,230 @@ public final class S3RestClient {
     }
 
     /**
+     * 分页列举存储桶对象：{@code GET /bucket?list-type=2}。
+     */
+    public ListObjectsResult listObjectsV2(S3Config config,
+                                           String bucket,
+                                           String prefix,
+                                           int maxKeys,
+                                           String continuationToken) throws S3Exception {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("list-type", "2");
+        if (prefix != null && !prefix.isEmpty()) {
+            query.put("prefix", prefix);
+        }
+        if (maxKeys > 0) {
+            query.put("max-keys", String.valueOf(Math.min(maxKeys, 1000)));
+        }
+        if (continuationToken != null && !continuationToken.isEmpty()) {
+            query.put("continuation-token", continuationToken);
+        }
+        final HttpUrl url = S3EndpointResolver.resolveUrl(config, bucket, "", query);
+        return executeWithRetry(config, null, new RequestFactory() {
+            @Override
+            public Request build() throws S3Exception {
+                Request request = new Request.Builder()
+                        .url(url)
+                        .get()
+                        .build();
+                return signRequest(request, config, AwsV4Signer.EMPTY_SHA256);
+            }
+        }, new ResponseHandler<ListObjectsResult>() {
+            @Override
+            public ListObjectsResult handle(Response response, String bodyString) throws S3Exception {
+                return S3XmlParser.parseListObjectsV2(bodyString);
+            }
+        });
+    }
+
+    /**
+     * 查询远端对象元信息：{@code HEAD /bucket/key}。
+     */
+    public ObjectMetadata headObject(S3Config config,
+                                     String bucket,
+                                     String objectKey,
+                                     CallController controller) throws S3Exception {
+        final HttpUrl url = S3EndpointResolver.resolveUrl(config, bucket, objectKey, null);
+        return executeWithRetry(config, controller, new RequestFactory() {
+            @Override
+            public Request build() throws S3Exception {
+                Request request = new Request.Builder()
+                        .url(url)
+                        .head()
+                        .build();
+                return signRequest(request, config, AwsV4Signer.EMPTY_SHA256);
+            }
+        }, new ResponseHandler<ObjectMetadata>() {
+            @Override
+            public ObjectMetadata handle(Response response, String bodyString) {
+                long contentLength = -1L;
+                String lenHeader = response.header("Content-Length");
+                if (lenHeader != null && !lenHeader.trim().isEmpty()) {
+                    try {
+                        contentLength = Long.parseLong(lenHeader.trim());
+                    } catch (NumberFormatException ignored) {
+                        contentLength = -1L;
+                    }
+                }
+                String eTag = S3XmlParser.stripQuotes(response.header("ETag"));
+                String contentType = response.header("Content-Type");
+                if (contentType == null || contentType.trim().isEmpty()) {
+                    contentType = "application/octet-stream";
+                }
+                String acceptRanges = response.header("Accept-Ranges");
+                boolean supportsRange = acceptRanges == null || !"none".equalsIgnoreCase(acceptRanges.trim());
+                return new ObjectMetadata(contentLength, eTag, contentType, supportsRange);
+            }
+        });
+    }
+
+    /**
+     * 流式下载远端对象或其指定字节区间 {@code [offset, offset + length)} 到本地临时文件。
+     *
+     * <p>当 {@code offset >= 0 && length > 0} 时携带 HTTP {@code Range} 请求头并要求服务端返回 {@code 206 Partial Content}；
+     * 否则执行整文件单流 {@code GET} 下载并在重试前截断临时文件。</p>
+     *
+     * @return 实际写入本地临时文件的字节数。
+     */
+    public long downloadRange(S3Config config,
+                              String bucket,
+                              String objectKey,
+                              long offset,
+                              long length,
+                              File targetTempFile,
+                              FileSliceRequestBody.ProgressCallback progressCallback,
+                              CallController controller) throws S3Exception {
+        final boolean isRange = offset >= 0L && length > 0L;
+        final HttpUrl url = S3EndpointResolver.resolveUrl(config, bucket, objectKey, null);
+        int maxAttempts = Math.max(1, config.getMaxRetries() + 1);
+        S3Exception lastException = null;
+        OkHttpClient client = getHttpClient(config);
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (controller != null && controller.isStopped()) {
+                throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "下载已被暂停或取消");
+            }
+
+            Request.Builder builder = new Request.Builder()
+                    .url(url)
+                    .get();
+            if (isRange) {
+                long end = offset + length - 1L;
+                builder.header("Range", "bytes=" + offset + "-" + end);
+            }
+            Request request = signRequest(builder.build(), config, AwsV4Signer.EMPTY_SHA256);
+            Call call = client.newCall(request);
+            if (controller != null) {
+                controller.registerCall(call);
+            }
+
+            try {
+                try (Response response = call.execute()) {
+                    if (!response.isSuccessful()) {
+                        String bodyString = readBodyString(response.body());
+                        S3Exception ex = S3XmlParser.parseError(
+                                response.code(), bodyString, response.header("x-amz-request-id"));
+                        lastException = ex;
+                        if (!ex.isRetryable() || attempt == maxAttempts) {
+                            throw ex;
+                        }
+                        S3Log.w("S3 下载请求失败(第 " + attempt + "/" + maxAttempts + " 次)，准备重试: " + ex.getMessage());
+                    } else if (isRange && response.code() != 206) {
+                        throw new S3Exception(
+                                S3ErrorCode.HTTP_ERROR,
+                                "服务端不支持 Range 分片响应 (HTTP " + response.code() + ")",
+                                response.code(),
+                                null,
+                                response.header("x-amz-request-id"),
+                                false,
+                                null
+                        );
+                    } else {
+                        ResponseBody body = response.body();
+                        if (body == null) {
+                            if (length > 0L) {
+                                throw new S3Exception(S3ErrorCode.NETWORK_ERROR, "下载响应体为空", true, null);
+                            }
+                            return 0L;
+                        }
+                        long written = 0L;
+                        byte[] buffer = new byte[DOWNLOAD_BUFFER_SIZE];
+                        try (InputStream in = body.byteStream();
+                             RandomAccessFile raf = new RandomAccessFile(targetTempFile, "rw")) {
+                            if (isRange) {
+                                raf.seek(offset);
+                            } else {
+                                raf.setLength(0L);
+                                raf.seek(0L);
+                            }
+                            int read;
+                            while ((read = in.read(buffer)) != -1) {
+                                if (controller != null && controller.isStopped()) {
+                                    throw new InterruptedIOException("下载已被暂停或取消");
+                                }
+                                raf.write(buffer, 0, read);
+                                written += read;
+                                if (progressCallback != null) {
+                                    progressCallback.onProgress(read, written);
+                                }
+                            }
+                        }
+                        if (length > 0L && written != length) {
+                            lastException = new S3Exception(
+                                    S3ErrorCode.NETWORK_ERROR,
+                                    "下载分片数据不完整: expected=" + length + ", actual=" + written,
+                                    true,
+                                    null
+                            );
+                            if (attempt == maxAttempts) {
+                                throw lastException;
+                            }
+                            S3Log.w("S3 下载数据不完整(第 " + attempt + "/" + maxAttempts + " 次)，准备重试: "
+                                    + lastException.getMessage());
+                        } else {
+                            return written;
+                        }
+                    }
+                }
+            } catch (InterruptedIOException e) {
+                if (controller != null && controller.isStopped()) {
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "下载已被暂停或取消", e);
+                }
+                lastException = new S3Exception(S3ErrorCode.NETWORK_ERROR, "下载读写超时: " + e.getMessage(), true, e);
+                if (attempt == maxAttempts) {
+                    throw lastException;
+                }
+                S3Log.w("S3 下载超时(第 " + attempt + "/" + maxAttempts + " 次)，准备重试");
+            } catch (IOException e) {
+                if (controller != null && controller.isStopped()) {
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "下载已被暂停或取消", e);
+                }
+                lastException = new S3Exception(S3ErrorCode.NETWORK_ERROR, "下载 IO 错误: " + e.getMessage(), true, e);
+                if (attempt == maxAttempts) {
+                    throw lastException;
+                }
+                S3Log.w("S3 下载网络错误(第 " + attempt + "/" + maxAttempts + " 次)，准备重试: " + e.getMessage());
+            } catch (S3Exception e) {
+                if (controller != null && controller.isStopped()) {
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "下载已被暂停或取消", e);
+                }
+                if (!e.isRetryable() || attempt == maxAttempts) {
+                    throw e;
+                }
+                lastException = e;
+            } finally {
+                if (controller != null) {
+                    controller.unregisterCall(call);
+                }
+            }
+
+            sleepBackoff(attempt, controller);
+        }
+
+        throw lastException != null ? lastException : new S3Exception(S3ErrorCode.UNKNOWN, "未知下载错误");
+    }
+
+    /**
      * 删除远端对象：{@code DELETE /bucket/key}。
      * 若服务端返回 404 / NoSuchKey，视为已删除完毕（幂等成功）。
      */
@@ -367,7 +610,7 @@ public final class S3RestClient {
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             if (controller != null && controller.isStopped()) {
-                throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "上传已被暂停或取消");
+                throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "传输已被暂停或取消");
             }
 
             Request request = factory.build();
@@ -392,7 +635,7 @@ public final class S3RestClient {
                 }
             } catch (InterruptedIOException e) {
                 if (controller != null && controller.isStopped()) {
-                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "上传已被暂停或取消", e);
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "传输已被暂停或取消", e);
                 }
                 lastException = new S3Exception(S3ErrorCode.NETWORK_ERROR, "网络读写超时: " + e.getMessage(), true, e);
                 if (attempt == maxAttempts) {
@@ -401,7 +644,7 @@ public final class S3RestClient {
                 S3Log.w("S3 请求超时(第 " + attempt + "/" + maxAttempts + " 次)，准备重试");
             } catch (IOException e) {
                 if (controller != null && controller.isStopped()) {
-                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "上传已被暂停或取消", e);
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "传输已被暂停或取消", e);
                 }
                 lastException = new S3Exception(S3ErrorCode.NETWORK_ERROR, "网络 IO 错误: " + e.getMessage(), true, e);
                 if (attempt == maxAttempts) {
@@ -410,7 +653,7 @@ public final class S3RestClient {
                 S3Log.w("S3 网络错误(第 " + attempt + "/" + maxAttempts + " 次)，准备重试: " + e.getMessage());
             } catch (S3Exception e) {
                 if (controller != null && controller.isStopped()) {
-                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "上传已被暂停或取消", e);
+                    throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "传输已被暂停或取消", e);
                 }
                 if (!e.isRetryable() || attempt == maxAttempts) {
                     throw e;
@@ -433,7 +676,7 @@ public final class S3RestClient {
         long waited = 0L;
         while (waited < delayMs) {
             if (controller != null && controller.isStopped()) {
-                throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "上传已被暂停或取消");
+                throw new S3Exception(S3ErrorCode.UPLOAD_ABORTED, "传输已被暂停或取消");
             }
             long step = Math.min(50L, delayMs - waited);
             try {

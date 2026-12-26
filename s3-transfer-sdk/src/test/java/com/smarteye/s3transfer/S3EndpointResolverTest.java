@@ -46,4 +46,22 @@ public class S3EndpointResolverTest {
         Assert.assertEquals("https://demo-1250000000.cos.ap-guangzhou.myqcloud.com/video.mp4",
                 url.toString());
     }
+
+    @Test
+    public void testListObjectsV2BucketRootUrls() {
+        S3Config minio = S3Config.minio("http://192.168.1.10:9000", "ak", "sk").build();
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("list-type", "2");
+        query.put("prefix", "demo/");
+        HttpUrl pathUrl = S3EndpointResolver.resolveUrl(minio, "videos", "", query);
+        Assert.assertEquals("http://192.168.1.10:9000/videos?list-type=2&prefix=demo%2F",
+                pathUrl.toString());
+
+        S3Config oss = S3Config.aliyunOss("https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", "ak", "sk").build();
+        Map<String, String> q2 = new LinkedHashMap<>();
+        q2.put("list-type", "2");
+        HttpUrl vhostUrl = S3EndpointResolver.resolveUrl(oss, "videos", "", q2);
+        Assert.assertEquals("https://videos.oss-cn-hangzhou.aliyuncs.com/?list-type=2",
+                vhostUrl.toString());
+    }
 }

@@ -6,7 +6,6 @@ package com.smarteye.s3transfer.internal.store;
 public final class PartRecord {
 
     public static final int STATUS_PENDING = 0;
-    public static final int STATUS_UPLOADING = 1;
     public static final int STATUS_COMPLETED = 2;
 
     private final String taskId;

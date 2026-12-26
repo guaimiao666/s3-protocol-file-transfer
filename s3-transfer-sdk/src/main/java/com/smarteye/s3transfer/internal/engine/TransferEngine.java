@@ -1,9 +1,13 @@
 package com.smarteye.s3transfer.internal.engine;
 
 import com.smarteye.s3transfer.DeleteCallback;
+import com.smarteye.s3transfer.DownloadRequest;
+import com.smarteye.s3transfer.ListObjectsCallback;
+import com.smarteye.s3transfer.ListObjectsResult;
 import com.smarteye.s3transfer.S3Config;
 import com.smarteye.s3transfer.S3ErrorCode;
 import com.smarteye.s3transfer.S3Exception;
+import com.smarteye.s3transfer.TransferDirection;
 import com.smarteye.s3transfer.TransferListener;
 import com.smarteye.s3transfer.TransferState;
 import com.smarteye.s3transfer.TransferTask;
@@ -34,10 +38,11 @@ public final class TransferEngine {
     private final ExecutorService controlExecutor;
 
     private final ConcurrentHashMap<String, S3Config> configs = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, UploadTaskRunner> activeRunners = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, TaskRunner> activeRunners = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, TransferListener> listeners = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Map<String, String>> metadataCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, S3Config> inlineConfigCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> downloadOverwriteCache = new ConcurrentHashMap<>();
 
     public TransferEngine(TransferStore store, CallbackDispatcher dispatcher) {
         this.store = store;
@@ -134,7 +139,68 @@ public final class TransferEngine {
             listeners.put(taskId, listener);
         }
 
-        launchRunner(task, config, listener, request.getUserMetadata());
+        launchUploadRunner(task, config, listener, request.getUserMetadata());
+        return taskId;
+    }
+
+    public String enqueueDownload(DownloadRequest request, TransferListener listener) {
+        String configId = request.getConfigId();
+        S3Config config = request.getInlineConfig();
+        if (config == null && configId != null) {
+            config = configs.get(configId);
+        }
+        if (config == null) {
+            throw new IllegalStateException("未找到 configId 对应的配置: " + configId);
+        }
+
+        String bucket = request.getBucket();
+        if (bucket == null || bucket.isEmpty()) {
+            bucket = config.getDefaultBucket();
+        }
+        if (bucket == null || bucket.isEmpty()) {
+            throw new IllegalArgumentException("必须在 DownloadRequest 或 S3Config.defaultBucket 中指定 bucket");
+        }
+
+        File destinationFile = request.getDestinationFile();
+        long now = System.currentTimeMillis();
+        String taskId = request.getTaskId() != null ? request.getTaskId() : UUID.randomUUID().toString();
+
+        TransferTask task = new TransferTask(
+                taskId,
+                configId,
+                TransferDirection.DOWNLOAD,
+                config.getPlatform(),
+                config.getEndpoint(),
+                config.getRegion(),
+                bucket,
+                request.getObjectKey(),
+                destinationFile.getAbsolutePath(),
+                "application/octet-stream",
+                0L,
+                0L,
+                null,
+                config.getPartSizeBytes(),
+                0,
+                0,
+                0L,
+                TransferState.WAITING,
+                null,
+                null,
+                null,
+                now,
+                now
+        );
+
+        store.saveTask(task);
+        downloadOverwriteCache.put(taskId, request.isOverwrite());
+        if (request.getInlineConfig() != null) {
+            inlineConfigCache.put(taskId, request.getInlineConfig());
+        }
+        if (listener != null) {
+            listeners.put(taskId, listener);
+        }
+
+        launchDownloadRunner(task, config, listener, request.isOverwrite());
         return taskId;
     }
 
@@ -142,7 +208,7 @@ public final class TransferEngine {
         if (taskId == null) {
             return;
         }
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
             runner.requestPause();
             return;
@@ -155,7 +221,7 @@ public final class TransferEngine {
                     task.getTotalParts(),
                     task.getCompletedParts(),
                     task.getUploadedBytes(),
-                    null,
+                    task.getETag(),
                     null,
                     null,
                     System.currentTimeMillis()
@@ -166,7 +232,7 @@ public final class TransferEngine {
     }
 
     public void pauseAll() {
-        for (UploadTaskRunner runner : activeRunners.values()) {
+        for (TaskRunner runner : activeRunners.values()) {
             runner.requestPause();
         }
     }
@@ -178,7 +244,7 @@ public final class TransferEngine {
         if (listener != null) {
             listeners.put(taskId, listener);
         }
-        UploadTaskRunner active = activeRunners.get(taskId);
+        TaskRunner active = activeRunners.get(taskId);
         if (active != null) {
             if (listener != null) {
                 active.setListener(listener);
@@ -211,7 +277,7 @@ public final class TransferEngine {
                     task.getTotalParts(),
                     task.getCompletedParts(),
                     task.getUploadedBytes(),
-                    null,
+                    task.getETag(),
                     err.getErrorCode(),
                     err.getMessage(),
                     System.currentTimeMillis()
@@ -227,7 +293,7 @@ public final class TransferEngine {
                 task.getTotalParts(),
                 task.getCompletedParts(),
                 task.getUploadedBytes(),
-                null,
+                task.getETag(),
                 null,
                 null,
                 System.currentTimeMillis()
@@ -235,14 +301,20 @@ public final class TransferEngine {
         store.saveTask(waiting);
         emitStateChanged(taskId, waiting);
 
-        launchRunner(waiting, config, listeners.get(taskId), metadataCache.get(taskId));
+        if (waiting.getDirection() == TransferDirection.DOWNLOAD) {
+            Boolean overwrite = downloadOverwriteCache.get(taskId);
+            launchDownloadRunner(waiting, config, listeners.get(taskId),
+                    overwrite == null ? true : overwrite.booleanValue());
+        } else {
+            launchUploadRunner(waiting, config, listeners.get(taskId), metadataCache.get(taskId));
+        }
     }
 
     public void cancel(String taskId) {
         if (taskId == null) {
             return;
         }
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
             runner.requestCancel();
             return;
@@ -253,21 +325,28 @@ public final class TransferEngine {
             return;
         }
 
-        final String uploadId = task.getUploadId();
-        final S3Config config = resolveConfigForTask(task);
-        if (uploadId != null && !uploadId.isEmpty() && config != null) {
-            final TransferTask snapshot = task;
-            controlExecutor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        restClient.abortMultipartUpload(
-                                config, snapshot.getBucket(), snapshot.getObjectKey(), uploadId);
-                    } catch (S3Exception e) {
-                        S3Log.w("离线取消 AbortMultipartUpload 失败（忽略）: " + e.getMessage());
+        if (task.getDirection() == TransferDirection.DOWNLOAD) {
+            File tmp = DownloadTaskRunner.tempFileFor(task.getLocalFilePath());
+            if (tmp.exists()) {
+                tmp.delete();
+            }
+        } else {
+            final String uploadId = task.getUploadId();
+            final S3Config config = resolveConfigForTask(task);
+            if (uploadId != null && !uploadId.isEmpty() && config != null) {
+                final TransferTask snapshot = task;
+                controlExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            restClient.abortMultipartUpload(
+                                    config, snapshot.getBucket(), snapshot.getObjectKey(), uploadId);
+                        } catch (S3Exception e) {
+                            S3Log.w("离线取消 AbortMultipartUpload 失败（忽略）: " + e.getMessage());
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         store.deleteParts(taskId);
@@ -290,13 +369,23 @@ public final class TransferEngine {
         if (taskId == null) {
             return;
         }
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
-            runner.requestCancel();
+            runner.requestDelete();
+        } else {
+            TransferTask existing = store.getTask(taskId);
+            if (existing != null && existing.getDirection() == TransferDirection.DOWNLOAD
+                    && existing.getState() != TransferState.COMPLETED) {
+                File tmp = DownloadTaskRunner.tempFileFor(existing.getLocalFilePath());
+                if (tmp.exists()) {
+                    tmp.delete();
+                }
+            }
         }
         listeners.remove(taskId);
         metadataCache.remove(taskId);
         inlineConfigCache.remove(taskId);
+        downloadOverwriteCache.remove(taskId);
         store.deleteTask(taskId);
     }
 
@@ -336,6 +425,7 @@ public final class TransferEngine {
                         listeners.remove(taskId);
                         metadataCache.remove(taskId);
                         inlineConfigCache.remove(taskId);
+                        downloadOverwriteCache.remove(taskId);
                         store.deleteTask(taskId);
                         emitDeleteSuccess(callback);
                     } catch (S3Exception e) {
@@ -349,9 +439,14 @@ public final class TransferEngine {
             return;
         }
 
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
-            runner.requestCancel();
+            runner.requestDelete();
+        } else if (task.getDirection() == TransferDirection.DOWNLOAD) {
+            File tmp = DownloadTaskRunner.tempFileFor(task.getLocalFilePath());
+            if (tmp.exists()) {
+                tmp.delete();
+            }
         } else {
             final String uploadId = task.getUploadId();
             if (uploadId != null && !uploadId.isEmpty() && config != null) {
@@ -371,6 +466,7 @@ public final class TransferEngine {
         listeners.remove(taskId);
         metadataCache.remove(taskId);
         inlineConfigCache.remove(taskId);
+        downloadOverwriteCache.remove(taskId);
         store.deleteTask(taskId);
         emitDeleteSuccess(callback);
     }
@@ -423,11 +519,60 @@ public final class TransferEngine {
         });
     }
 
+    public void listObjects(String configId,
+                            String bucket,
+                            String prefix,
+                            int maxKeys,
+                            String continuationToken,
+                            ListObjectsCallback callback) {
+        S3Config config = getConfig(configId);
+        if (config == null) {
+            emitListError(callback, new S3Exception(S3ErrorCode.CONFIG_NOT_FOUND,
+                    "未找到 configId 对应的配置: " + configId));
+            return;
+        }
+        listObjects(config, bucket, prefix, maxKeys, continuationToken, callback);
+    }
+
+    public void listObjects(final S3Config config,
+                            String bucket,
+                            final String prefix,
+                            final int maxKeys,
+                            final String continuationToken,
+                            final ListObjectsCallback callback) {
+        if (config == null) {
+            emitListError(callback, new S3Exception(S3ErrorCode.INVALID_ARGUMENT, "config 不能为空"));
+            return;
+        }
+        final String effectiveBucket = (bucket != null && !bucket.trim().isEmpty())
+                ? bucket.trim() : config.getDefaultBucket();
+        if (effectiveBucket == null || effectiveBucket.trim().isEmpty()) {
+            emitListError(callback, new S3Exception(S3ErrorCode.INVALID_ARGUMENT,
+                    "必须在参数或 S3Config.defaultBucket 中指定 bucket"));
+            return;
+        }
+        controlExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ListObjectsResult result = restClient.listObjectsV2(
+                            config, effectiveBucket, prefix, maxKeys, continuationToken);
+                    emitListSuccess(callback, result);
+                } catch (S3Exception e) {
+                    emitListError(callback, e);
+                } catch (Throwable t) {
+                    emitListError(callback, new S3Exception(
+                            S3ErrorCode.UNKNOWN, "列举远端文件异常: " + t.getMessage(), t));
+                }
+            }
+        });
+    }
+
     public TransferTask getTask(String taskId) {
         if (taskId == null) {
             return null;
         }
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
             return runner.getCurrentTask();
         }
@@ -438,7 +583,7 @@ public final class TransferEngine {
         List<TransferTask> stored = store.getAllTasks();
         for (int i = 0; i < stored.size(); i++) {
             TransferTask task = stored.get(i);
-            UploadTaskRunner runner = activeRunners.get(task.getTaskId());
+            TaskRunner runner = activeRunners.get(task.getTaskId());
             if (runner != null) {
                 stored.set(i, runner.getCurrentTask());
             }
@@ -455,7 +600,7 @@ public final class TransferEngine {
             return;
         }
         listeners.put(taskId, listener);
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
             runner.setListener(listener);
         }
@@ -466,7 +611,7 @@ public final class TransferEngine {
             return;
         }
         listeners.remove(taskId);
-        UploadTaskRunner runner = activeRunners.get(taskId);
+        TaskRunner runner = activeRunners.get(taskId);
         if (runner != null) {
             runner.setListener(null);
         }
@@ -488,10 +633,10 @@ public final class TransferEngine {
         return inlineConfigCache.get(task.getTaskId());
     }
 
-    private void launchRunner(TransferTask task,
-                              S3Config config,
-                              TransferListener listener,
-                              Map<String, String> userMetadata) {
+    private void launchUploadRunner(TransferTask task,
+                                    S3Config config,
+                                    TransferListener listener,
+                                    Map<String, String> userMetadata) {
         final String taskId = task.getTaskId();
         UploadTaskRunner runner = new UploadTaskRunner(
                 task,
@@ -501,9 +646,33 @@ public final class TransferEngine {
                 dispatcher,
                 listener,
                 userMetadata,
-                new UploadTaskRunner.CompletionHook() {
+                new TaskRunner.CompletionHook() {
                     @Override
-                    public void onFinished(String id, UploadTaskRunner finishedRunner) {
+                    public void onFinished(String id, TaskRunner finishedRunner) {
+                        activeRunners.remove(id, finishedRunner);
+                    }
+                }
+        );
+        activeRunners.put(taskId, runner);
+        taskExecutor.execute(runner);
+    }
+
+    private void launchDownloadRunner(TransferTask task,
+                                      S3Config config,
+                                      TransferListener listener,
+                                      boolean overwrite) {
+        final String taskId = task.getTaskId();
+        DownloadTaskRunner runner = new DownloadTaskRunner(
+                task,
+                config,
+                restClient,
+                store,
+                dispatcher,
+                listener,
+                overwrite,
+                new TaskRunner.CompletionHook() {
+                    @Override
+                    public void onFinished(String id, TaskRunner finishedRunner) {
                         activeRunners.remove(id, finishedRunner);
                     }
                 }
@@ -549,6 +718,28 @@ public final class TransferEngine {
     }
 
     private void emitDeleteError(final DeleteCallback callback, final S3Exception error) {
+        if (callback != null) {
+            dispatcher.dispatch(new Runnable() {
+                @Override
+                public void run() {
+                    callback.onError(error);
+                }
+            });
+        }
+    }
+
+    private void emitListSuccess(final ListObjectsCallback callback, final ListObjectsResult result) {
+        if (callback != null) {
+            dispatcher.dispatch(new Runnable() {
+                @Override
+                public void run() {
+                    callback.onSuccess(result);
+                }
+            });
+        }
+    }
+
+    private void emitListError(final ListObjectsCallback callback, final S3Exception error) {
         if (callback != null) {
             dispatcher.dispatch(new Runnable() {
                 @Override

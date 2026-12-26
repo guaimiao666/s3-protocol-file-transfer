@@ -1,7 +1,9 @@
 package com.smarteye.s3transfer.internal.http;
 
+import com.smarteye.s3transfer.ListObjectsResult;
 import com.smarteye.s3transfer.S3ErrorCode;
 import com.smarteye.s3transfer.S3Exception;
+import com.smarteye.s3transfer.S3ObjectInfo;
 import com.smarteye.s3transfer.internal.store.PartRecord;
 
 import org.w3c.dom.Document;
@@ -138,6 +140,50 @@ public final class S3XmlParser {
     }
 
     /**
+     * 解析 {@code ListObjectsV2} 响应 XML（{@code <ListBucketResult>}）。
+     */
+    public static ListObjectsResult parseListObjectsV2(String xml) throws S3Exception {
+        Document doc = parseDocument(xml);
+        Element root = doc.getDocumentElement();
+        if ("Error".equalsIgnoreCase(localName(root))) {
+            throw buildErrorException(200, root);
+        }
+
+        boolean truncated = "true".equalsIgnoreCase(getChildText(root, "IsTruncated"));
+        String nextToken = getChildText(root, "NextContinuationToken");
+        if (nextToken != null && nextToken.isEmpty()) {
+            nextToken = null;
+        }
+
+        List<S3ObjectInfo> objects = new ArrayList<>();
+        NodeList children = root.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node node = children.item(i);
+            if (node.getNodeType() == Node.ELEMENT_NODE && "Contents".equalsIgnoreCase(localName(node))) {
+                Element el = (Element) node;
+                String key = getChildText(el, "Key");
+                if (key == null || key.isEmpty()) {
+                    continue;
+                }
+                long size = 0L;
+                String sizeStr = getChildText(el, "Size");
+                if (sizeStr != null && !sizeStr.isEmpty()) {
+                    try {
+                        size = Long.parseLong(sizeStr);
+                    } catch (NumberFormatException ignored) {
+                        size = 0L;
+                    }
+                }
+                String eTag = stripQuotes(getChildText(el, "ETag"));
+                String lastModified = getChildText(el, "LastModified");
+                String storageClass = getChildText(el, "StorageClass");
+                objects.add(new S3ObjectInfo(key, size, eTag, lastModified, storageClass));
+            }
+        }
+        return new ListObjectsResult(objects, truncated, nextToken);
+    }
+
+    /**
      * 将服务端非 2xx HTTP 响应与可选 XML body 转换为结构化 {@link S3Exception}。
      */
     public static S3Exception parseError(int httpStatus, String xml, String headerRequestId) {
@@ -153,7 +199,14 @@ public final class S3XmlParser {
             }
         }
         boolean retryable = isRetryableHttpStatus(httpStatus);
-        String errorCode = httpStatus == 403 ? S3ErrorCode.SIGNATURE_ERROR : S3ErrorCode.HTTP_ERROR;
+        String errorCode;
+        if (httpStatus == 403) {
+            errorCode = S3ErrorCode.SIGNATURE_ERROR;
+        } else if (httpStatus == 404) {
+            errorCode = S3ErrorCode.OBJECT_NOT_FOUND;
+        } else {
+            errorCode = S3ErrorCode.HTTP_ERROR;
+        }
         String message = "HTTP " + httpStatus + (xml != null && !xml.trim().isEmpty() ? ": " + truncate(xml.trim(), 200) : "");
         return new S3Exception(errorCode, message, httpStatus, null, headerRequestId, retryable, null);
     }
@@ -225,6 +278,9 @@ public final class S3XmlParser {
     private static String mapS3ErrorCode(int httpStatus, String s3Code) {
         if ("NoSuchUpload".equalsIgnoreCase(s3Code)) {
             return S3ErrorCode.NO_SUCH_UPLOAD;
+        }
+        if ("NoSuchKey".equalsIgnoreCase(s3Code) || httpStatus == 404) {
+            return S3ErrorCode.OBJECT_NOT_FOUND;
         }
         if ("SignatureDoesNotMatch".equalsIgnoreCase(s3Code)
                 || "InvalidAccessKeyId".equalsIgnoreCase(s3Code)

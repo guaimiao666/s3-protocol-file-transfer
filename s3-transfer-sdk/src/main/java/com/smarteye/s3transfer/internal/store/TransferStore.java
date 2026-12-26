@@ -5,7 +5,7 @@ import com.smarteye.s3transfer.TransferTask;
 import java.util.List;
 
 /**
- * 上传任务与分片元数据持久化存储接口。
+ * 传输任务（上传/下载）与分片元数据持久化存储接口。
  */
 public interface TransferStore {
 

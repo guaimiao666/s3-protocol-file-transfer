@@ -17,38 +17,12 @@ public final class S3Log {
         enabled = isEnabled;
     }
 
-    public static boolean isEnabled() {
-        return enabled;
-    }
-
-    public static void d(String message) {
-        if (!enabled) {
-            return;
-        }
-        try {
-            Log.d(TAG, message);
-        } catch (Throwable ignored) {
-            // Plain JVM unit test environment
-        }
-    }
-
     public static void w(String message) {
         if (!enabled) {
             return;
         }
         try {
             Log.w(TAG, message);
-        } catch (Throwable ignored) {
-            // Plain JVM unit test environment
-        }
-    }
-
-    public static void w(String message, Throwable tr) {
-        if (!enabled) {
-            return;
-        }
-        try {
-            Log.w(TAG, message, tr);
         } catch (Throwable ignored) {
             // Plain JVM unit test environment
         }

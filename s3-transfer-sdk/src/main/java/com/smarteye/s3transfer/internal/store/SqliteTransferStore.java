@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import com.smarteye.s3transfer.S3Platform;
+import com.smarteye.s3transfer.TransferDirection;
 import com.smarteye.s3transfer.TransferState;
 import com.smarteye.s3transfer.TransferTask;
 
@@ -22,7 +23,7 @@ import java.util.List;
 public final class SqliteTransferStore extends SQLiteOpenHelper implements TransferStore {
 
     private static final String DB_NAME = "smarteye_s3_transfer.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
 
     private static final String TABLE_TASKS = "s3_transfer_tasks";
     private static final String TABLE_PARTS = "s3_transfer_parts";
@@ -37,6 +38,7 @@ public final class SqliteTransferStore extends SQLiteOpenHelper implements Trans
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_TASKS + " ("
                 + "task_id TEXT PRIMARY KEY,"
                 + "config_id TEXT,"
+                + "direction TEXT NOT NULL DEFAULT 'UPLOAD',"
                 + "platform TEXT NOT NULL,"
                 + "endpoint TEXT NOT NULL,"
                 + "region TEXT NOT NULL,"
@@ -72,11 +74,14 @@ public final class SqliteTransferStore extends SQLiteOpenHelper implements Trans
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // 后续版本升级在此处做平滑迁移
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE " + TABLE_TASKS
+                    + " ADD COLUMN direction TEXT NOT NULL DEFAULT 'UPLOAD'");
+        }
     }
 
     /**
-     * 进程重启初始化时，将上次被杀进程遗留的 WAITING / UPLOADING 任务重置为 PAUSED，
+     * 进程重启初始化时，将上次被杀进程遗留的 WAITING / UPLOADING / DOWNLOADING 任务重置为 PAUSED，
      * 方便业务侧直接调用 resume 恢复断点续传。
      */
     private synchronized void normalizeStaleActiveTasks() {
@@ -84,8 +89,9 @@ public final class SqliteTransferStore extends SQLiteOpenHelper implements Trans
         ContentValues cv = new ContentValues();
         cv.put("state", TransferState.PAUSED.name());
         cv.put("updated_at", System.currentTimeMillis());
-        db.update(TABLE_TASKS, cv, "state IN (?, ?)",
-                new String[]{TransferState.WAITING.name(), TransferState.UPLOADING.name()});
+        db.update(TABLE_TASKS, cv, "state IN (?, ?, ?)",
+                new String[]{TransferState.WAITING.name(), TransferState.UPLOADING.name(),
+                        TransferState.DOWNLOADING.name()});
     }
 
     @Override
@@ -94,6 +100,8 @@ public final class SqliteTransferStore extends SQLiteOpenHelper implements Trans
         ContentValues cv = new ContentValues();
         cv.put("task_id", task.getTaskId());
         cv.put("config_id", task.getConfigId());
+        cv.put("direction", task.getDirection() == null
+                ? TransferDirection.UPLOAD.name() : task.getDirection().name());
         cv.put("platform", task.getPlatform() == null ? S3Platform.CUSTOM.name() : task.getPlatform().name());
         cv.put("endpoint", task.getEndpoint());
         cv.put("region", task.getRegion());
@@ -227,9 +235,22 @@ public final class SqliteTransferStore extends SQLiteOpenHelper implements Trans
         } catch (Exception ignored) {
             state = TransferState.PAUSED;
         }
+        TransferDirection direction = TransferDirection.UPLOAD;
+        int directionIdx = cursor.getColumnIndex("direction");
+        if (directionIdx >= 0) {
+            String dirStr = cursor.getString(directionIdx);
+            if (dirStr != null && !dirStr.isEmpty()) {
+                try {
+                    direction = TransferDirection.valueOf(dirStr);
+                } catch (Exception ignored) {
+                    direction = TransferDirection.UPLOAD;
+                }
+            }
+        }
         return new TransferTask(
                 cursor.getString(cursor.getColumnIndexOrThrow("task_id")),
                 cursor.getString(cursor.getColumnIndexOrThrow("config_id")),
+                direction,
                 platform,
                 cursor.getString(cursor.getColumnIndexOrThrow("endpoint")),
                 cursor.getString(cursor.getColumnIndexOrThrow("region")),

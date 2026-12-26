@@ -9,6 +9,7 @@ import android.widget.Button;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import com.smarteye.s3transfer.TransferDirection;
 import com.smarteye.s3transfer.TransferState;
 import com.smarteye.s3transfer.TransferTask;
 
@@ -92,19 +93,23 @@ public class TaskListAdapter extends BaseAdapter {
 
         final TransferTask task = getItem(position);
         String fileName = new File(task.getLocalFilePath()).getName();
-        holder.title.setText(fileName + " [" + task.getPlatform().getDisplayName() + "]");
+        String dirLabel = task.getDirection() == TransferDirection.DOWNLOAD ? "下载" : "上传";
+        holder.title.setText(fileName + " [" + dirLabel + " · " + task.getPlatform().getDisplayName() + "]");
         holder.state.setText(task.getState().name());
         holder.target.setText(task.getBucket() + " / " + task.getObjectKey());
         holder.progressBar.setProgress(task.getProgressPercent());
 
         String detail = String.format(Locale.US, "%d%% | %.2f / %.2f MB | 分片 %d/%d",
                 task.getProgressPercent(),
-                bytesToMb(task.getUploadedBytes()),
+                bytesToMb(task.getTransferredBytes()),
                 bytesToMb(task.getFileSize()),
                 task.getCompletedParts(),
                 task.getTotalParts());
         if (task.getErrorMessage() != null && !task.getErrorMessage().isEmpty()) {
             detail += " | " + task.getErrorCode() + ": " + task.getErrorMessage();
+        } else if (task.getDirection() == TransferDirection.DOWNLOAD
+                && task.getState() == TransferState.COMPLETED) {
+            detail += " | 已保存: " + task.getLocalFilePath();
         } else if (task.getETag() != null && !task.getETag().isEmpty()) {
             detail += " | ETag=" + task.getETag();
         }

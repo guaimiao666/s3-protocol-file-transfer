@@ -89,4 +89,42 @@ public class S3XmlParserTest {
         Assert.assertEquals(S3ErrorCode.SIGNATURE_ERROR, sigErr.getErrorCode());
         Assert.assertFalse(sigErr.isRetryable());
     }
+
+    @Test
+    public void testParseListObjectsV2() throws Exception {
+        String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                + "<IsTruncated>true</IsTruncated>"
+                + "<NextContinuationToken>token-page-2</NextContinuationToken>"
+                + "<Contents>"
+                + "<Key>demo/a.mp4</Key>"
+                + "<LastModified>2026-12-26T08:00:00.000Z</LastModified>"
+                + "<ETag>\"etag-a\"</ETag>"
+                + "<Size>12582912</Size>"
+                + "<StorageClass>STANDARD</StorageClass>"
+                + "</Contents>"
+                + "<Contents>"
+                + "<Key>demo/b.txt</Key>"
+                + "<Size>42</Size>"
+                + "<ETag>etag-b</ETag>"
+                + "</Contents>"
+                + "</ListBucketResult>";
+
+        ListObjectsResult result = S3XmlParser.parseListObjectsV2(xml);
+        Assert.assertTrue(result.isTruncated());
+        Assert.assertEquals("token-page-2", result.getNextContinuationToken());
+        Assert.assertEquals(2, result.getObjects().size());
+
+        S3ObjectInfo first = result.getObjects().get(0);
+        Assert.assertEquals("demo/a.mp4", first.getKey());
+        Assert.assertEquals(12582912L, first.getSize());
+        Assert.assertEquals("etag-a", first.getETag());
+        Assert.assertEquals("2026-12-26T08:00:00.000Z", first.getLastModified());
+        Assert.assertEquals("STANDARD", first.getStorageClass());
+
+        S3ObjectInfo second = result.getObjects().get(1);
+        Assert.assertEquals("demo/b.txt", second.getKey());
+        Assert.assertEquals(42L, second.getSize());
+        Assert.assertEquals("etag-b", second.getETag());
+    }
 }

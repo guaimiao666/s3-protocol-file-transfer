@@ -13,7 +13,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -340,14 +339,5 @@ public final class AwsV4Signer {
             out[i * 2 + 1] = HEX_CHARS[v & 0x0F];
         }
         return new String(out);
-    }
-
-    /** 辅助：保留给需要调试或测试的 CanonicalRequest 摘要工具（无副作用）。 */
-    static Map<String, String> headerSnapshot(Request request) {
-        Map<String, String> map = new HashMap<>();
-        for (int i = 0; i < request.headers().size(); i++) {
-            map.put(request.headers().name(i).toLowerCase(Locale.US), request.headers().value(i));
-        }
-        return map;
     }
 }

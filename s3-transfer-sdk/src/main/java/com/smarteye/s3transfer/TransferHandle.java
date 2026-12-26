@@ -1,9 +1,10 @@
 package com.smarteye.s3transfer;
 
 /**
- * 上传任务控制句柄。
+ * 传输任务控制句柄（上传与下载共用）。
  *
- * <p>调用 {@link S3TransferManager#upload(UploadRequest, TransferListener)} 后返回，
+ * <p>调用 {@link S3TransferManager#upload(UploadRequest, TransferListener)} 或
+ * {@link S3TransferManager#download(DownloadRequest, TransferListener)} 后返回，
  * 可通过它直接控制该任务的暂停、恢复、取消以及查询最新快照。</p>
  */
 public final class TransferHandle {
@@ -21,7 +22,7 @@ public final class TransferHandle {
         return taskId;
     }
 
-    /** 暂停当前任务（立即中止网络请求，保留已上传分片与 UploadId）。 */
+    /** 暂停当前任务（立即中止网络请求；上传保留 UploadId、下载保留 .s3tmp 临时文件与已完成分片）。 */
     public void pause() {
         manager.pause(taskId);
     }
@@ -36,7 +37,7 @@ public final class TransferHandle {
         manager.resume(taskId, listener);
     }
 
-    /** 取消当前任务（中止网络请求并通知服务端 AbortMultipartUpload 清理碎片）。 */
+    /** 取消当前任务（中止网络请求；上传通知服务端 AbortMultipartUpload 清理碎片，下载删除 .s3tmp 临时文件）。 */
     public void cancel() {
         manager.cancel(taskId);
     }

@@ -33,13 +33,9 @@ import okhttp3.Call;
 /**
  * 单个上传任务的执行器，负责单文件上传与大文件并发分片上传、断点续传、ListParts 对账、暂停与取消。
  */
-final class UploadTaskRunner implements Runnable {
+final class UploadTaskRunner implements TaskRunner {
 
     private static final long PROGRESS_THROTTLE_MS = 100L;
-
-    interface CompletionHook {
-        void onFinished(String taskId, UploadTaskRunner runner);
-    }
 
     private final S3Config config;
     private final S3RestClient restClient;
@@ -54,6 +50,7 @@ final class UploadTaskRunner implements Runnable {
 
     private final AtomicBoolean pauseRequested = new AtomicBoolean(false);
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+    private final AtomicBoolean deleteRequested = new AtomicBoolean(false);
     private final Set<Call> activeCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final ConcurrentHashMap<Integer, Long> inFlightPartBytes = new ConcurrentHashMap<>();
     private final AtomicLong completedBytes = new AtomicLong(0L);
@@ -101,27 +98,34 @@ final class UploadTaskRunner implements Runnable {
         this.completionHook = completionHook;
     }
 
-    void setListener(TransferListener listener) {
+    @Override
+    public void setListener(TransferListener listener) {
         this.listenerRef.set(listener);
     }
 
-    void requestPause() {
+    @Override
+    public void requestPause() {
         if (pauseRequested.compareAndSet(false, true)) {
             abortActiveIo();
         }
     }
 
-    void requestCancel() {
+    @Override
+    public void requestCancel() {
         if (cancelRequested.compareAndSet(false, true)) {
             abortActiveIo();
         }
     }
 
-    boolean isCancelRequested() {
-        return cancelRequested.get();
+    @Override
+    public void requestDelete() {
+        deleteRequested.set(true);
+        listenerRef.set(null);
+        requestCancel();
     }
 
-    TransferTask getCurrentTask() {
+    @Override
+    public TransferTask getCurrentTask() {
         return taskRef.get();
     }
 
@@ -435,6 +439,9 @@ final class UploadTaskRunner implements Runnable {
     }
 
     private synchronized void updatePartProgressSnapshot(String uploadId, int totalParts, long doneBytes) {
+        if (deleteRequested.get()) {
+            return;
+        }
         TransferTask current = taskRef.get();
         int doneCount = countCompletedParts();
         TransferTask updated = current.copyWith(
@@ -506,6 +513,21 @@ final class UploadTaskRunner implements Runnable {
                     S3Log.w("AbortMultipartUpload 失败（忽略继续本地取消）: " + e.getMessage());
                 }
             }
+            if (deleteRequested.get()) {
+                store.deleteTask(taskId);
+                taskRef.set(current.copyWith(
+                        TransferState.CANCELED,
+                        null,
+                        current.getTotalParts(),
+                        0,
+                        0L,
+                        null,
+                        S3ErrorCode.UPLOAD_ABORTED,
+                        "任务已删除",
+                        System.currentTimeMillis()
+                ));
+                return;
+            }
             store.deleteParts(taskId);
             transitionState(TransferState.CANCELED, null, current.getTotalParts(),
                     0, 0L, null, S3ErrorCode.UPLOAD_ABORTED, "用户已取消");
@@ -520,6 +542,9 @@ final class UploadTaskRunner implements Runnable {
     }
 
     private synchronized void completeTask(String eTag, int totalParts, int completedParts) {
+        if (deleteRequested.get()) {
+            return;
+        }
         TransferTask current = taskRef.get();
         TransferTask updated = current.copyWith(
                 TransferState.COMPLETED,
@@ -549,6 +574,9 @@ final class UploadTaskRunner implements Runnable {
     }
 
     private synchronized void failTask(final S3Exception error) {
+        if (deleteRequested.get()) {
+            return;
+        }
         TransferTask current = taskRef.get();
         if (current.getState().isTerminal()) {
             return;
@@ -590,6 +618,9 @@ final class UploadTaskRunner implements Runnable {
                                               String eTag,
                                               String errorCode,
                                               String errorMessage) {
+        if (deleteRequested.get()) {
+            return;
+        }
         TransferTask current = taskRef.get();
         TransferTask updated = current.copyWith(
                 state,

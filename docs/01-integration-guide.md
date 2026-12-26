@@ -78,10 +78,11 @@ SDK 的 `AndroidManifest.xml` 已自动声明：
 <uses-permission android:name="android.permission.INTERNET" />
 ```
 
-### 1. 读取本地文件权限
+### 1. 读写本地文件权限
 
 - 若上传的是 **App 私有目录文件**（`getFilesDir()`、`getCacheDir()`、`getExternalFilesDir()`），**无需**申请存储权限。
 - 若上传的是共享外部存储文件（如 `/sdcard/...`），请自行申请 `READ_EXTERNAL_STORAGE` 动态权限（Android 6.0+），或者使用 `Intent.ACTION_OPEN_DOCUMENT` 选择文件后拷贝到缓存目录再上传（见 Demo `MainActivity.java`）。
+- 若下载到 **App 私有目录**（`getExternalFilesDir(null)`、`getFilesDir()`、`getCacheDir()`），**无需**申请存储权限；若需写入共享外部存储目录，Android 6–9 需自行申请 `WRITE_EXTERNAL_STORAGE` 权限（Android 10+ 建议使用 App 私有目录或 MediaStore）。
 
 ### 2. 对接内网 HTTP MinIO（Android 9+ 明文限制）
 
@@ -172,3 +173,5 @@ android:networkSecurityConfig="@xml/network_security_config"
 | `FILE_MODIFIED` | 暂停后本地文件被覆盖/修改 | 无法安全续传，需删除旧任务重新上传 |
 | `CONFIG_NOT_FOUND` | 进程重启后调用 `resume(taskId, listener)` 但尚未重新 `registerConfig` | 先重新注册对应 `configId`，或调用 `resume(taskId, overrideConfig, listener)` |
 | `NoSuchUpload` | 服务端已过期清理该 `UploadId` | SDK 内部会在恢复时自动重新初始化新会话，一般无需人工介入 |
+| `OBJECT_NOT_FOUND` (`404 / NoSuchKey`) | 远端对象不存在或 `objectKey` / `bucket` 拼写错误 | 核对桶内真实对象路径（前导 `/` 会被自动去除） |
+| `目标文件已存在且未允许覆盖` (`INVALID_ARGUMENT`) | `DownloadRequest` 设置了 `overwrite(false)` 且本地目标路径已存在文件 | 改为 `overwrite(true)`（默认）或更换 `destinationFile` |

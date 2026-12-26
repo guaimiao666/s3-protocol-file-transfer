@@ -15,7 +15,8 @@ import java.util.List;
  * 多平台 S3 协议文件传输管理器（SDK 对外主入口）。
  *
  * <p>支持同时注册多个 S3 兼容平台（MinIO、AWS S3、阿里云 OSS、腾讯云 COS 等），
- * 提供大文件自动分片上传、SQLite 持久化断点续传、暂停/恢复、取消以及实时进度回调。</p>
+ * 提供大文件自动分片上传、并发 HTTP Range 分片下载、SQLite 持久化断点续传、
+ * 暂停/恢复/取消、存储桶对象列举（ListObjectsV2）、远端对象删除以及实时进度回调。</p>
  *
  * <p>典型用法：</p>
  * <pre>{@code
@@ -108,14 +109,29 @@ public final class S3TransferManager {
     }
 
     /**
-     * 暂停指定任务（立即中止当前网络 IO，保留 UploadId 与已完成分片以便后续续传）。
+     * 发起文件下载任务（异步执行；大文件自动启用并发 HTTP Range 分片下载与断点续传）。
+     *
+     * @param request  下载请求参数。
+     * @param listener 状态与进度回调监听器（可传 {@code null}）。
+     * @return 任务控制句柄 {@link TransferHandle}。
+     */
+    public TransferHandle download(DownloadRequest request, TransferListener listener) {
+        if (request == null) {
+            throw new IllegalArgumentException("request 不能为空");
+        }
+        String taskId = engine.enqueueDownload(request, listener);
+        return new TransferHandle(taskId, this);
+    }
+
+    /**
+     * 暂停指定任务（立即中止当前网络 IO；上传保留 UploadId、下载保留 .s3tmp 临时文件与已完成分片以便续传）。
      */
     public void pause(String taskId) {
         engine.pause(taskId);
     }
 
     /**
-     * 暂停全部活跃中的上传任务。
+     * 暂停全部活跃中的传输任务（上传与下载）。
      */
     public void pauseAll() {
         engine.pauseAll();
@@ -136,14 +152,14 @@ public final class S3TransferManager {
     }
 
     /**
-     * 取消任务（中止网络请求，并异步通知服务端执行 AbortMultipartUpload 清理碎片）。
+     * 取消任务（中止网络请求；上传异步发送 AbortMultipartUpload 清理服务端碎片，下载删除 .s3tmp 临时文件）。
      */
     public void cancel(String taskId) {
         engine.cancel(taskId);
     }
 
     /**
-     * 删除本地任务记录（若任务正在上传，会先触发取消）。
+     * 删除本地任务记录（活跃任务会先触发取消并阻止回写 SQLite；未完成下载任务会清理 .s3tmp 临时文件）。
      */
     public void deleteTask(String taskId) {
         engine.deleteTask(taskId);
@@ -187,6 +203,50 @@ public final class S3TransferManager {
                                    String objectKey,
                                    DeleteCallback callback) {
         engine.deleteRemoteObject(config, bucket, objectKey, callback);
+    }
+
+    /**
+     * 分页列举已注册平台存储桶中的对象（默认每页最多 200 条）。
+     */
+    public void listObjects(String configId,
+                            String bucket,
+                            String prefix,
+                            ListObjectsCallback callback) {
+        engine.listObjects(configId, bucket, prefix, 200, null, callback);
+    }
+
+    /**
+     * 分页列举指定配置存储桶中的对象（默认每页最多 200 条）。
+     */
+    public void listObjects(S3Config config,
+                            String bucket,
+                            String prefix,
+                            ListObjectsCallback callback) {
+        engine.listObjects(config, bucket, prefix, 200, null, callback);
+    }
+
+    /**
+     * 分页列举已注册平台存储桶中的对象（{@code ListObjectsV2}）。
+     */
+    public void listObjects(String configId,
+                            String bucket,
+                            String prefix,
+                            int maxKeys,
+                            String continuationToken,
+                            ListObjectsCallback callback) {
+        engine.listObjects(configId, bucket, prefix, maxKeys, continuationToken, callback);
+    }
+
+    /**
+     * 分页列举指定配置存储桶中的对象（{@code ListObjectsV2}）。
+     */
+    public void listObjects(S3Config config,
+                            String bucket,
+                            String prefix,
+                            int maxKeys,
+                            String continuationToken,
+                            ListObjectsCallback callback) {
+        engine.listObjects(config, bucket, prefix, maxKeys, continuationToken, callback);
     }
 
     /**

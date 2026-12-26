@@ -10,10 +10,12 @@ import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,7 @@ import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okio.Buffer;
 
 /**
  * 基于 MockWebServer 的内存 S3 服务端端到端集成测试。
@@ -516,6 +519,476 @@ public class S3TransferEngineTest {
         Assert.assertTrue(fakeS3.allRequestsSigned);
     }
 
+    @Test
+    public void testSinglePartDownloadSuccess() throws Exception {
+        byte[] content = "hello-smarteye-s3-download".getBytes(StandardCharsets.UTF_8);
+        fakeS3.objects.put("/test-bucket/docs/single.txt", content);
+        File dest = new File(tempDir, "single_down.txt");
+
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+        AtomicReference<TransferTask> completedRef = new AtomicReference<>();
+
+        manager.download(DownloadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("docs/single.txt")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                completedRef.set(task);
+                done.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                done.countDown();
+            }
+        });
+
+        Assert.assertTrue(done.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(errRef.get());
+        Assert.assertNotNull(completedRef.get());
+        Assert.assertEquals(TransferDirection.DOWNLOAD, completedRef.get().getDirection());
+        Assert.assertEquals(TransferState.COMPLETED, completedRef.get().getState());
+        Assert.assertArrayEquals(content, readAllBytes(dest));
+        Assert.assertFalse(new File(dest.getAbsolutePath() + ".s3tmp").exists());
+        Assert.assertTrue(fakeS3.allRequestsSigned);
+    }
+
+    @Test
+    public void testMultipartRangeDownloadSuccess() throws Exception {
+        byte[] content = createRandomBytes(400 * 1024); // 4 个 Range 分片: 128K + 128K + 128K + 16K
+        fakeS3.objects.put("/test-bucket/big_down.bin", content);
+        File dest = new File(tempDir, "big_down.bin");
+
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+        AtomicReference<TransferTask> completedRef = new AtomicReference<>();
+
+        manager.download(DownloadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("big_down.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                completedRef.set(task);
+                done.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                done.countDown();
+            }
+        });
+
+        Assert.assertTrue(done.await(15, TimeUnit.SECONDS));
+        Assert.assertNull(errRef.get());
+        Assert.assertNotNull(completedRef.get());
+        Assert.assertEquals(TransferState.COMPLETED, completedRef.get().getState());
+        Assert.assertEquals(4, completedRef.get().getTotalParts());
+        Assert.assertEquals(4, completedRef.get().getCompletedParts());
+        Assert.assertArrayEquals(content, readAllBytes(dest));
+        Assert.assertFalse(new File(dest.getAbsolutePath() + ".s3tmp").exists());
+        Assert.assertTrue(fakeS3.downloadRangeCalls.size() >= 4);
+        Assert.assertTrue(fakeS3.allRequestsSigned);
+    }
+
+    @Test
+    public void testDownloadPauseAndResumeSkipsCompletedParts() throws Exception {
+        byte[] content = createRandomBytes(400 * 1024);
+        fakeS3.objects.put("/test-bucket/pause_down.bin", content);
+        File dest = new File(tempDir, "pause_down.bin");
+
+        S3Config serialConfig = S3Config.minio(server.url("/").toString(), "testAK", "testSK")
+                .defaultBucket("test-bucket")
+                .partSizeBytes(128 * 1024)
+                .multipartThresholdBytes(128 * 1024)
+                .enforceMinPartSize(false)
+                .maxConcurrentParts(1)
+                .maxRetries(1)
+                .build();
+        manager.registerConfig("minio-serial-dl", serialConfig);
+
+        CountDownLatch pausedLatch = new CountDownLatch(1);
+        AtomicReference<String> taskIdRef = new AtomicReference<>();
+
+        fakeS3.beforeDownloadPart2Response = new Runnable() {
+            @Override
+            public void run() {
+                String id = taskIdRef.get();
+                if (id != null) {
+                    manager.pause(id);
+                }
+            }
+        };
+
+        TransferHandle handle = manager.download(DownloadRequest.newBuilder()
+                .configId("minio-serial-dl")
+                .objectKey("pause_down.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onStateChanged(TransferTask task) {
+                if (task.getState() == TransferState.PAUSED) {
+                    pausedLatch.countDown();
+                }
+            }
+        });
+        taskIdRef.set(handle.getTaskId());
+
+        Assert.assertTrue(pausedLatch.await(10, TimeUnit.SECONDS));
+        TransferTask pausedTask = manager.getTask(handle.getTaskId());
+        Assert.assertEquals(TransferState.PAUSED, pausedTask.getState());
+        Assert.assertTrue("至少应完成第 1 个分片", pausedTask.getCompletedParts() >= 1);
+        Assert.assertTrue("暂停时应保留 .s3tmp 临时文件", new File(dest.getAbsolutePath() + ".s3tmp").exists());
+
+        // 恢复下载
+        fakeS3.beforeDownloadPart2Response = null;
+        CountDownLatch completedLatch = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+
+        manager.resume(handle.getTaskId(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                completedLatch.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                completedLatch.countDown();
+            }
+        });
+
+        Assert.assertTrue(completedLatch.await(15, TimeUnit.SECONDS));
+        Assert.assertNull(errRef.get());
+        Assert.assertArrayEquals(content, readAllBytes(dest));
+        // 第 1 个分片 (0..131071) 不应被重下
+        Assert.assertEquals(1, fakeS3.downloadRangeCalls.get("bytes=0-131071").get());
+    }
+
+    @Test
+    public void testDownloadCancelDeletesTempFile() throws Exception {
+        byte[] content = createRandomBytes(400 * 1024);
+        fakeS3.objects.put("/test-bucket/cancel_down.bin", content);
+        File dest = new File(tempDir, "cancel_down.bin");
+
+        S3Config serialConfig = S3Config.minio(server.url("/").toString(), "testAK", "testSK")
+                .defaultBucket("test-bucket")
+                .partSizeBytes(128 * 1024)
+                .multipartThresholdBytes(128 * 1024)
+                .enforceMinPartSize(false)
+                .maxConcurrentParts(1)
+                .maxRetries(0)
+                .build();
+        manager.registerConfig("minio-cancel-dl", serialConfig);
+
+        CountDownLatch canceledLatch = new CountDownLatch(1);
+        AtomicReference<String> taskIdRef = new AtomicReference<>();
+        fakeS3.beforeDownloadPart2Response = new Runnable() {
+            @Override
+            public void run() {
+                String id = taskIdRef.get();
+                if (id != null) {
+                    manager.cancel(id);
+                }
+            }
+        };
+
+        TransferHandle handle = manager.download(DownloadRequest.newBuilder()
+                .configId("minio-cancel-dl")
+                .objectKey("cancel_down.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onStateChanged(TransferTask task) {
+                if (task.getState() == TransferState.CANCELED) {
+                    canceledLatch.countDown();
+                }
+            }
+        });
+        taskIdRef.set(handle.getTaskId());
+
+        Assert.assertTrue(canceledLatch.await(10, TimeUnit.SECONDS));
+        Assert.assertEquals(TransferState.CANCELED, manager.getTask(handle.getTaskId()).getState());
+        Assert.assertFalse(new File(dest.getAbsolutePath() + ".s3tmp").exists());
+        Assert.assertFalse(dest.exists());
+    }
+
+    @Test
+    public void testDownloadResumeAfterEngineRestart() throws Exception {
+        byte[] content = createRandomBytes(400 * 1024);
+        fakeS3.objects.put("/test-bucket/restart_down.bin", content);
+        File dest = new File(tempDir, "restart_down.bin");
+
+        S3Config serialConfig = S3Config.minio(server.url("/").toString(), "testAK", "testSK")
+                .defaultBucket("test-bucket")
+                .partSizeBytes(128 * 1024)
+                .multipartThresholdBytes(128 * 1024)
+                .enforceMinPartSize(false)
+                .maxConcurrentParts(1)
+                .maxRetries(1)
+                .build();
+        manager.registerConfig("minio-restart-dl", serialConfig);
+
+        CountDownLatch pausedLatch = new CountDownLatch(1);
+        AtomicReference<String> taskIdRef = new AtomicReference<>();
+        fakeS3.beforeDownloadPart2Response = new Runnable() {
+            @Override
+            public void run() {
+                String id = taskIdRef.get();
+                if (id != null) {
+                    manager.pause(id);
+                }
+            }
+        };
+
+        TransferHandle handle = manager.download(DownloadRequest.newBuilder()
+                .configId("minio-restart-dl")
+                .objectKey("restart_down.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onStateChanged(TransferTask task) {
+                if (task.getState() == TransferState.PAUSED) {
+                    pausedLatch.countDown();
+                }
+            }
+        });
+        taskIdRef.set(handle.getTaskId());
+        Assert.assertTrue(pausedLatch.await(10, TimeUnit.SECONDS));
+
+        // 模拟进程重启：关闭旧实例并新建实例（复用同一个 store）
+        manager.shutdown();
+        store.simulateProcessRestart();
+        fakeS3.beforeDownloadPart2Response = null;
+
+        manager = new S3TransferManager(store, SYNC_DISPATCHER);
+        manager.registerConfig("minio-restart-dl", serialConfig);
+
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+        manager.resume(handle.getTaskId(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                done.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                done.countDown();
+            }
+        });
+
+        Assert.assertTrue(done.await(15, TimeUnit.SECONDS));
+        Assert.assertNull(errRef.get());
+        Assert.assertArrayEquals(content, readAllBytes(dest));
+        Assert.assertEquals(1, fakeS3.downloadRangeCalls.get("bytes=0-131071").get());
+    }
+
+    @Test
+    public void testDownloadNotFoundFailsWithObjectNotFound() throws Exception {
+        File dest = new File(tempDir, "missing.bin");
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+
+        manager.download(DownloadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("no/such/file.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                done.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                done.countDown();
+            }
+        });
+
+        Assert.assertTrue(done.await(10, TimeUnit.SECONDS));
+        Assert.assertNotNull(errRef.get());
+        Assert.assertEquals(S3ErrorCode.OBJECT_NOT_FOUND, errRef.get().getErrorCode());
+        Assert.assertFalse(dest.exists());
+    }
+
+    @Test
+    public void testListObjectsV2PaginationAndDownload() throws Exception {
+        byte[] contentA = "alpha-content".getBytes(StandardCharsets.UTF_8);
+        byte[] contentB = "beta-content-123".getBytes(StandardCharsets.UTF_8);
+        byte[] contentC = "other-content".getBytes(StandardCharsets.UTF_8);
+        fakeS3.objects.put("/test-bucket/demo/a.txt", contentA);
+        fakeS3.objects.put("/test-bucket/demo/b.txt", contentB);
+        fakeS3.objects.put("/test-bucket/other/c.txt", contentC);
+
+        // 第一页：prefix=demo/, maxKeys=1
+        CountDownLatch page1Latch = new CountDownLatch(1);
+        AtomicReference<ListObjectsResult> page1Ref = new AtomicReference<>();
+        AtomicReference<S3Exception> err1 = new AtomicReference<>();
+        manager.listObjects("minio", "test-bucket", "demo/", 1, null, new ListObjectsCallback() {
+            @Override
+            public void onSuccess(ListObjectsResult result) {
+                page1Ref.set(result);
+                page1Latch.countDown();
+            }
+
+            @Override
+            public void onError(S3Exception error) {
+                err1.set(error);
+                page1Latch.countDown();
+            }
+        });
+        Assert.assertTrue(page1Latch.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(err1.get());
+        ListObjectsResult page1 = page1Ref.get();
+        Assert.assertTrue(page1.isTruncated());
+        Assert.assertNotNull(page1.getNextContinuationToken());
+        Assert.assertEquals(1, page1.getObjects().size());
+        Assert.assertEquals("demo/a.txt", page1.getObjects().get(0).getKey());
+
+        // 第二页：携带 continuationToken
+        CountDownLatch page2Latch = new CountDownLatch(1);
+        AtomicReference<ListObjectsResult> page2Ref = new AtomicReference<>();
+        AtomicReference<S3Exception> err2 = new AtomicReference<>();
+        manager.listObjects("minio", "test-bucket", "demo/", 1,
+                page1.getNextContinuationToken(), new ListObjectsCallback() {
+                    @Override
+                    public void onSuccess(ListObjectsResult result) {
+                        page2Ref.set(result);
+                        page2Latch.countDown();
+                    }
+
+                    @Override
+                    public void onError(S3Exception error) {
+                        err2.set(error);
+                        page2Latch.countDown();
+                    }
+                });
+        Assert.assertTrue(page2Latch.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(err2.get());
+        ListObjectsResult page2 = page2Ref.get();
+        Assert.assertFalse(page2.isTruncated());
+        Assert.assertEquals(1, page2.getObjects().size());
+        String keyB = page2.getObjects().get(0).getKey();
+        Assert.assertEquals("demo/b.txt", keyB);
+
+        // 按列举出的 Key 发起下载并校验字节一致
+        File dest = new File(tempDir, "picked_b.txt");
+        CountDownLatch dlLatch = new CountDownLatch(1);
+        AtomicReference<S3Exception> dlErr = new AtomicReference<>();
+        manager.download(DownloadRequest.newBuilder()
+                .configId("minio")
+                .objectKey(keyB)
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                dlLatch.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                dlErr.set(error);
+                dlLatch.countDown();
+            }
+        });
+        Assert.assertTrue(dlLatch.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(dlErr.get());
+        Assert.assertArrayEquals(contentB, readAllBytes(dest));
+        Assert.assertTrue(fakeS3.allRequestsSigned);
+    }
+
+    @Test
+    public void testDeleteActiveUploadDoesNotResurrectInStore() throws Exception {
+        byte[] data = createRandomBytes(320 * 1024);
+        File file = writeTempFile("delete_active.bin", data);
+        AtomicReference<String> taskIdRef = new AtomicReference<>();
+        CountDownLatch hookFired = new CountDownLatch(1);
+
+        fakeS3.beforePart2Response = new Runnable() {
+            @Override
+            public void run() {
+                String id = taskIdRef.get();
+                if (id != null) {
+                    manager.deleteTask(id);
+                }
+                hookFired.countDown();
+            }
+        };
+
+        TransferHandle handle = manager.upload(UploadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("test/delete_active.bin")
+                .file(file)
+                .build(), null);
+        taskIdRef.set(handle.getTaskId());
+
+        Assert.assertTrue(hookFired.await(10, TimeUnit.SECONDS));
+        // 等待工作线程收尾并退出 activeRunners
+        Thread.sleep(400L);
+
+        Assert.assertNull(manager.getTask(handle.getTaskId()));
+        Assert.assertNull(store.getTask(handle.getTaskId()));
+        Assert.assertTrue(store.getParts(handle.getTaskId()).isEmpty());
+    }
+
+    @Test
+    public void testMultipartDownloadWithoutETagSucceeds() throws Exception {
+        fakeS3.omitHeadETag = true;
+        byte[] data = createRandomBytes(320 * 1024);
+        fakeS3.objects.put("/test-bucket/test/no_etag.bin", data);
+        File dest = new File(tempDir, "no_etag_out.bin");
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<S3Exception> errRef = new AtomicReference<>();
+        AtomicReference<TransferTask> completedRef = new AtomicReference<>();
+
+        manager.download(DownloadRequest.newBuilder()
+                .configId("minio")
+                .objectKey("test/no_etag.bin")
+                .destinationFile(dest)
+                .build(), new TransferListenerAdapter() {
+            @Override
+            public void onCompleted(TransferTask task) {
+                completedRef.set(task);
+                latch.countDown();
+            }
+
+            @Override
+            public void onError(TransferTask task, S3Exception error) {
+                errRef.set(error);
+                latch.countDown();
+            }
+        });
+
+        Assert.assertTrue(latch.await(10, TimeUnit.SECONDS));
+        Assert.assertNull(errRef.get());
+        Assert.assertNotNull(completedRef.get());
+        Assert.assertEquals(TransferState.COMPLETED, completedRef.get().getState());
+        Assert.assertEquals(3, completedRef.get().getCompletedParts());
+        Assert.assertArrayEquals(data, readAllBytes(dest));
+    }
+
+    private static byte[] readAllBytes(File file) throws IOException {
+        try (FileInputStream in = new FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) != -1) {
+                out.write(buf, 0, r);
+            }
+            return out.toByteArray();
+        }
+    }
+
     private File writeTempFile(String name, byte[] data) throws IOException {
         File f = new File(tempDir, name);
         try (FileOutputStream fos = new FileOutputStream(f)) {
@@ -534,13 +1007,16 @@ public class S3TransferEngineTest {
         final ConcurrentHashMap<String, byte[]> objects = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, Map<Integer, byte[]>> multipartSessions = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Integer, AtomicInteger> uploadPartCalls = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, AtomicInteger> downloadRangeCalls = new ConcurrentHashMap<>();
         final List<String> abortedUploadIds = Collections.synchronizedList(new ArrayList<String>());
         final List<String> deletedObjectPaths = Collections.synchronizedList(new ArrayList<String>());
         final AtomicInteger uploadIdSeq = new AtomicInteger(1);
         volatile boolean allRequestsSigned = true;
         volatile Runnable beforePart2Response;
+        volatile Runnable beforeDownloadPart2Response;
         volatile int failOncePartNumber = -1;
         volatile boolean failedOnce = false;
+        volatile boolean omitHeadETag = false;
 
         @Override
         public MockResponse dispatch(RecordedRequest request) {
@@ -651,6 +1127,110 @@ public class S3TransferEngineTest {
                 }
                 return new MockResponse().setResponseCode(404)
                         .setBody("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+            }
+
+            // HEAD /bucket/key -> HeadObject
+            if ("HEAD".equals(method)) {
+                byte[] bytes = objects.get(path);
+                if (bytes == null) {
+                    return new MockResponse().setResponseCode(404);
+                }
+                MockResponse headResp = new MockResponse().setResponseCode(200)
+                        .addHeader("Content-Length", String.valueOf(bytes.length))
+                        .addHeader("Content-Type", "application/octet-stream")
+                        .addHeader("Accept-Ranges", "bytes");
+                if (!omitHeadETag) {
+                    headResp.addHeader("ETag", "\"etag-" + bytes.length + "\"");
+                }
+                return headResp;
+            }
+
+            // GET /bucket?list-type=2 -> ListObjectsV2
+            if ("GET".equals(method) && "2".equals(request.getRequestUrl().queryParameter("list-type"))) {
+                String bucketPrefix = path.endsWith("/") ? path : (path + "/");
+                String prefix = request.getRequestUrl().queryParameter("prefix");
+                String maxKeysStr = request.getRequestUrl().queryParameter("max-keys");
+                String token = request.getRequestUrl().queryParameter("continuation-token");
+                int maxKeys = 1000;
+                if (maxKeysStr != null && !maxKeysStr.isEmpty()) {
+                    maxKeys = Integer.parseInt(maxKeysStr);
+                }
+                int startIdx = 0;
+                if (token != null && !token.isEmpty()) {
+                    startIdx = Integer.parseInt(token);
+                }
+
+                List<String> matched = new ArrayList<>();
+                for (String fullPath : objects.keySet()) {
+                    if (fullPath.startsWith(bucketPrefix)) {
+                        String key = fullPath.substring(bucketPrefix.length());
+                        if (prefix == null || prefix.isEmpty() || key.startsWith(prefix)) {
+                            matched.add(key);
+                        }
+                    }
+                }
+                Collections.sort(matched);
+
+                int endIdx = Math.min(matched.size(), startIdx + maxKeys);
+                boolean truncated = endIdx < matched.size();
+                StringBuilder xml = new StringBuilder("<ListBucketResult>");
+                xml.append("<IsTruncated>").append(truncated).append("</IsTruncated>");
+                if (truncated) {
+                    xml.append("<NextContinuationToken>").append(endIdx).append("</NextContinuationToken>");
+                }
+                for (int i = startIdx; i < endIdx; i++) {
+                    String key = matched.get(i);
+                    byte[] data = objects.get(bucketPrefix + key);
+                    xml.append("<Contents>")
+                            .append("<Key>").append(key).append("</Key>")
+                            .append("<Size>").append(data == null ? 0 : data.length).append("</Size>")
+                            .append("<ETag>\"etag-").append(data == null ? 0 : data.length).append("\"</ETag>")
+                            .append("<LastModified>2026-12-26T08:00:00.000Z</LastModified>")
+                            .append("</Contents>");
+                }
+                xml.append("</ListBucketResult>");
+                return new MockResponse().setResponseCode(200).setBody(xml.toString());
+            }
+
+            // GET /bucket/key (no uploadId) -> GetObject / Range
+            if ("GET".equals(method) && uploadId == null) {
+                byte[] bytes = objects.get(path);
+                if (bytes == null) {
+                    return new MockResponse().setResponseCode(404)
+                            .setBody("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+                }
+                String range = request.getHeader("Range");
+                if (range != null && range.startsWith("bytes=")) {
+                    downloadRangeCalls.computeIfAbsent(range, k -> new AtomicInteger(0)).incrementAndGet();
+                    String[] parts = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(parts[0]);
+                    int end = Integer.parseInt(parts[1]);
+                    if (start > 0) {
+                        Runnable hook = beforeDownloadPart2Response;
+                        if (hook != null) {
+                            hook.run();
+                            try {
+                                Thread.sleep(150L);
+                            } catch (InterruptedException ignored) {
+                            }
+                        }
+                    }
+                    byte[] slice = Arrays.copyOfRange(bytes, start, end + 1);
+                    Buffer body = new Buffer().write(slice);
+                    MockResponse rangeResp = new MockResponse().setResponseCode(206)
+                            .addHeader("Content-Range", "bytes " + start + "-" + end + "/" + bytes.length)
+                            .addHeader("Content-Length", String.valueOf(slice.length))
+                            .setBody(body);
+                    if (!omitHeadETag) {
+                        rangeResp.addHeader("ETag", "\"etag-" + bytes.length + "\"");
+                    }
+                    return rangeResp;
+                }
+                Buffer body = new Buffer().write(bytes);
+                return new MockResponse().setResponseCode(200)
+                        .addHeader("Content-Length", String.valueOf(bytes.length))
+                        .addHeader("ETag", "\"etag-" + bytes.length + "\"")
+                        .setBody(body);
             }
 
             // PUT /bucket/key -> PutObject
